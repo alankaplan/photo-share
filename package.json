@@ -1,0 +1,12 @@
+{
+  "name": "photo-share",
+  "version": "1.0.0",
+  "private": true,
+  "description": "Private, end-to-end encrypted photo sharing in the browser",
+  "type": "module",
+  "engines": { "node": ">=22.13" },
+  "scripts": {
+    "start": "node server.js",
+    "test": "node --test"
+  }
+}

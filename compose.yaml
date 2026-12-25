@@ -1,0 +1,21 @@
+# Runs the app behind Caddy, which obtains and renews the HTTPS certificate.
+# Usage: DOMAIN=photos.example.com docker compose up -d
+services:
+  app:
+    build: .
+    restart: unless-stopped
+    environment:
+      BASE_URL: https://${DOMAIN:?Set DOMAIN to your domain name}
+      TRUSTED_PROXIES: 1
+    volumes:
+      - photos:/data
+  caddy:
+    image: caddy:2-alpine
+    restart: unless-stopped
+    command: caddy reverse-proxy --from ${DOMAIN} --to app:3000
+    ports: ["80:80", "443:443"]
+    volumes:
+      - caddy:/data
+volumes:
+  photos:
+  caddy:
