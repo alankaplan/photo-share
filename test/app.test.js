@@ -5,9 +5,11 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { createApp } from '../server.js';
+import nodeCrypto from 'node:crypto';
 import * as C from '../public/crypto.js';
 
 let app, base, dataDir;
+const ORIGIN = 'https://photos.test';
 const PASSWORD = 'correct horse battery';
 const PIXELS = new TextEncoder().encode('SECRET-PIXELS '.repeat(50));
 
@@ -57,7 +59,7 @@ const invite = async () => (await ann.req('POST', '/api/invites', {})).data.code
 
 before(async () => {
   dataDir = fs.mkdtempSync(path.join(os.tmpdir(), 'photo-share-'));
-  app = createApp({ dataDir, quotaBytes: 20_000 });
+  app = createApp({ dataDir, quotaBytes: 20_000, origin: ORIGIN });
   await new Promise((r) => app.server.listen(0, '127.0.0.1', r));
   base = `http://127.0.0.1:${app.server.address().port}`;
   assert.equal((await ann.register('ann', app.createInvite())).status, 200);
@@ -163,6 +165,76 @@ test('sign-in, sign-out and the recovery code', async () => {
   assert.equal((await session.req('GET', '/api/me')).status, 401, 'old sessions end');
   assert.equal((await new Client().login('bob', PASSWORD)).status, 401);
   assert.equal((await bob.login('bob', 'another long password')).status, 200);
+});
+
+// A minimal software passkey.
+class Authenticator {
+  constructor() {
+    this.id = nodeCrypto.randomBytes(16);
+    this.keys = nodeCrypto.generateKeyPairSync('ec', { namedCurve: 'prime256v1' });
+    this.secret = nodeCrypto.randomBytes(32); // stands in for the PRF output
+  }
+  respond(type, challenge, { origin = ORIGIN, rpId = 'photos.test', flags = 0x05 } = {}) {
+    const create = type === 'webauthn.create';
+    const idLength = Buffer.from([0, this.id.length]);
+    const authData = Buffer.concat([nodeCrypto.createHash('sha256').update(rpId).digest(),
+      Buffer.from([flags | (create ? 0x40 : 0), 0, 0, 0, 0]), ...(create ? [Buffer.alloc(16), idLength, this.id] : [])]);
+    const clientData = Buffer.from(JSON.stringify({ type, challenge, origin, crossOrigin: false }));
+    const signed = Buffer.concat([authData, nodeCrypto.createHash('sha256').update(clientData).digest()]);
+    return {
+      credentialId: this.id.toString('base64'), authData: authData.toString('base64'), clientData: clientData.toString('base64'),
+      signature: nodeCrypto.sign('sha256', signed, this.keys.privateKey).toString('base64'),
+    };
+  }
+}
+
+test('passkeys: adding, signing in, forgeries and removal', async () => {
+  const c = new Client();
+  await c.register('pat', await invite());
+  const { data: { salt } } = await c.req('POST', '/api/salt', { username: 'pat' });
+  const { authKey, wrapKey } = await C.deriveFromPassword(PASSWORD, salt);
+  const key = new Authenticator();
+  const options = () => c.req('POST', '/api/passkeys/options', { currentAuthKey: authKey });
+  assert.equal((await c.req('POST', '/api/passkeys/options', { currentAuthKey: C.toB64(C.randomBytes(32)) })).status, 403);
+
+  const { data: opts } = await options();
+  const pkcs8 = await C.openPrivateKey(wrapKey, opts.encPriv);
+  const registration = {
+    ...key.respond('webauthn.create', opts.challenge), name: 'Test',
+    publicKey: key.keys.publicKey.export({ type: 'spki', format: 'der' }).toString('base64'),
+    encPriv: await C.sealPrivateKey(await C.deriveFromPasskey(key.secret), pkcs8),
+  };
+  assert.equal((await new Client().req('POST', '/api/passkeys', registration)).status, 401);
+  assert.equal((await c.req('POST', '/api/passkeys', registration)).status, 200);
+  assert.equal((await c.req('POST', '/api/passkeys', registration)).status, 400, 'challenge works once');
+
+  const challenge = async () => (await new Client().req('POST', '/api/passkey-login/options', {})).data.challenge;
+  const login = (body, client = new Client()) => client.req('POST', '/api/passkey-login', body);
+  const fresh = new Client();
+  const good = key.respond('webauthn.get', await challenge());
+  const res = await login(good, fresh);
+  assert.equal(res.status, 200);
+  assert.equal(res.data.user.username, 'pat');
+  const identity = await C.loadIdentity(await C.openPrivateKey(await C.deriveFromPasskey(key.secret), res.data.encPriv));
+  assert.equal(identity.publicKey, c.registeredPublicKey);
+  assert.equal((await fresh.req('GET', '/api/me')).status, 200);
+
+  assert.equal((await login(good)).status, 400, 'replay');
+  assert.equal((await login(key.respond('webauthn.get', 'made-up'))).status, 400);
+  assert.equal((await login(key.respond('webauthn.get', (await options()).data.challenge))).status, 400, 'wrong purpose');
+  assert.equal((await login(key.respond('webauthn.create', await challenge()))).status, 400);
+  for (const bad of [{ origin: 'https://evil.test' }, { rpId: 'evil.test' }, { flags: 0x01 }]) {
+    assert.equal((await login(key.respond('webauthn.get', await challenge(), bad))).status, 400, JSON.stringify(bad));
+  }
+  const forged = new Authenticator();
+  forged.id = key.id;
+  assert.equal((await login(forged.respond('webauthn.get', await challenge()))).status, 401);
+
+  const { data: { passkeys: [saved] } } = await c.req('GET', '/api/passkeys');
+  assert.equal((await ann.req('DELETE', `/api/passkeys/${saved.id}`)).status, 404);
+  assert.equal((await c.req('DELETE', `/api/passkeys/${saved.id}`)).status, 200);
+  assert.equal((await login(key.respond('webauthn.get', await challenge()))).status, 401);
+  assert.equal((await new Client().login('pat', PASSWORD)).status, 200, 'the password still works');
 });
 
 test('password guessing is rate limited', async () => {

@@ -31,6 +31,8 @@ const SECURITY_HEADERS = {
 const DAY = 86_400_000;
 const SESSION_MS = 14 * DAY;
 const INVITE_MS = 7 * DAY;
+const CHALLENGE_MS = 5 * 60_000;
+const MAX_PASSKEYS = 20;
 const MAX_JSON = 256 * 1024;
 const MAX_UPLOAD = 30 * 1024 * 1024;
 const WRAPPED_KEY_BYTES = 384; // RSA-3072 output
@@ -76,6 +78,34 @@ const credentials = (b) => ({
   encPriv: b64(b.encPriv, 'private key', 500, 4000),
 });
 
+// WebAuthn (passkeys) ---------------------------------------------------------
+// Checks shared by registration and sign-in: https://www.w3.org/TR/webauthn-3/
+// Returns the challenge, which the caller must still look up and consume.
+function checkCeremony({ type, clientData, authData, origin, rpId }) {
+  const client = parseJson(clientData);
+  if (client.type !== type || client.origin !== origin || client.crossOrigin === true
+    || typeof client.challenge !== 'string') fail(400, 'Invalid passkey response');
+  const rpIdHash = crypto.createHash('sha256').update(rpId).digest();
+  if (!authData.subarray(0, 32).equals(rpIdHash)) fail(400, 'Invalid passkey response');
+  // 0x01: user present. 0x04: user verified by fingerprint, face or PIN.
+  if ((authData[32] & 0x05) !== 0x05) fail(400, 'Your device did not confirm it was you');
+  return client.challenge;
+}
+function passkeyPublicKey(spki) {
+  let key;
+  try { key = crypto.createPublicKey({ key: spki, format: 'der', type: 'spki' }); } catch { fail(400, 'Invalid passkey'); }
+  const { namedCurve, modulusLength } = key.asymmetricKeyDetails;
+  const ok = key.asymmetricKeyType === 'ed25519'
+    || (key.asymmetricKeyType === 'ec' && namedCurve === 'prime256v1')
+    || (key.asymmetricKeyType === 'rsa' && modulusLength >= 2048 && modulusLength <= 4096);
+  return ok ? key : fail(400, 'This type of passkey is not supported');
+}
+function validSignature(spki, authData, clientData, signature) {
+  const key = passkeyPublicKey(spki);
+  const signed = Buffer.concat([authData, crypto.createHash('sha256').update(clientData).digest()]);
+  return crypto.verify(key.asymmetricKeyType === 'ed25519' ? null : 'sha256', signed, key, signature);
+}
+
 function readBody(req, limit) {
   return new Promise((resolve, reject) => {
     const tooBig = () => reject(new HttpError(413, 'That is too large to upload'));
@@ -98,7 +128,8 @@ function parseJson(buf) {
   return value;
 }
 
-export function createApp({ dataDir, quotaBytes = 5 * 1024 ** 3, trustedProxies = 0 }) {
+export function createApp({ dataDir, quotaBytes = 5 * 1024 ** 3, trustedProxies = 0, origin }) {
+  const rpId = new URL(origin).hostname;
   const blobDir = path.join(dataDir, 'blobs');
   fs.mkdirSync(blobDir, { recursive: true, mode: 0o700 });
   const db = new DatabaseSync(path.join(dataDir, 'photo-share.db'));
@@ -114,6 +145,12 @@ export function createApp({ dataDir, quotaBytes = 5 * 1024 ** 3, trustedProxies 
     CREATE TABLE IF NOT EXISTS sessions (
       token_hash TEXT PRIMARY KEY,
       user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE, expires_at INTEGER NOT NULL);
+    -- enc_priv is another copy of the private key, encrypted with a secret only the passkey can produce.
+    CREATE TABLE IF NOT EXISTS passkeys (
+      id TEXT PRIMARY KEY, credential_id TEXT NOT NULL UNIQUE,
+      user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+      public_key TEXT NOT NULL, enc_priv TEXT NOT NULL, name TEXT NOT NULL, created_at INTEGER NOT NULL);
+    CREATE INDEX IF NOT EXISTS passkeys_user ON passkeys(user_id);
     CREATE TABLE IF NOT EXISTS invites (code_hash TEXT PRIMARY KEY, expires_at INTEGER NOT NULL);
     CREATE TABLE IF NOT EXISTS photos (
       id TEXT PRIMARY KEY, blob TEXT NOT NULL UNIQUE,
@@ -169,6 +206,19 @@ export function createApp({ dataDir, quotaBytes = 5 * 1024 ** 3, trustedProxies 
       limit(`user:${name}`, 100, 15 * 60_000);
     }
   }
+  // Passkey challenges (in memory): single use, short lived, and tied to one purpose.
+  const challenges = new Map();
+  function newChallenge(purpose) {
+    if (challenges.size >= 10_000) challenges.delete(challenges.keys().next().value);
+    const challenge = token();
+    challenges.set(challenge, { purpose, expires: Date.now() + CHALLENGE_MS });
+    return challenge;
+  }
+  function useChallenge(challenge, purpose) {
+    const c = challenges.get(challenge);
+    challenges.delete(challenge);
+    if (!c || c.purpose !== purpose || c.expires < Date.now()) fail(400, 'That took too long. Please try again');
+  }
   function clientIp(req) {
     if (trustedProxies > 0) {
       // Each trusted proxy appends one address; anything further left is client-supplied.
@@ -181,6 +231,7 @@ export function createApp({ dataDir, quotaBytes = 5 * 1024 ** 3, trustedProxies 
   const cleanup = () => {
     const now = Date.now();
     for (const [k, h] of hits) if (h.reset < now) hits.delete(k);
+    for (const [k, c] of challenges) if (c.expires < now) challenges.delete(k);
     q('DELETE FROM sessions WHERE expires_at < ?').run(now);
     q('DELETE FROM invites WHERE expires_at < ?').run(now);
   };
@@ -314,6 +365,69 @@ export function createApp({ dataDir, quotaBytes = 5 * 1024 ** 3, trustedProxies 
       });
       startSession(req, res, user.id);
       return {};
+    },
+    // Adding a passkey needs the current password: the browser must decrypt the private key
+    // to make the new copy, and a borrowed signed-in browser must not be enough.
+    'POST /api/passkeys/options': async (req, _res, body) => {
+      const user = requireUser(req);
+      limitAuth(req, user.username);
+      if (!(await checkSecret(b64(body.currentAuthKey, 'key', 32), user.auth_hash))) fail(403, 'Wrong password');
+      return {
+        challenge: newChallenge(`register:${user.id}`), origin, rpId, encPriv: user.enc_priv,
+        existing: q('SELECT credential_id FROM passkeys WHERE user_id = ?').all(user.id).map((r) => r.credential_id),
+      };
+    },
+    'POST /api/passkeys': async (req, _res, body) => {
+      const user = requireUser(req);
+      const authData = Buffer.from(b64(body.authData, 'passkey', 55, 4096), 'base64');
+      const clientData = Buffer.from(b64(body.clientData, 'passkey', 1, 4096), 'base64');
+      useChallenge(checkCeremony({ type: 'webauthn.create', clientData, authData, origin, rpId }), `register:${user.id}`);
+      // authData: rpIdHash 32, flags 1, counter 4, aaguid 16, id length 2, id
+      const idEnd = 55 + authData.readUInt16BE(53);
+      if (!(authData[32] & 0x40) || idEnd === 55 || idEnd > 55 + 1023 || idEnd > authData.length) fail(400, 'Invalid passkey');
+      const credentialId = authData.subarray(55, idEnd).toString('base64');
+      // No attestation is requested, so the key is as trustworthy as the signed-in user who sends it.
+      const publicKey = b64(body.publicKey, 'passkey', 32, 1000);
+      passkeyPublicKey(Buffer.from(publicKey, 'base64'));
+      const encPriv = b64(body.encPriv, 'private key', 500, 4000);
+      const name = typeof body.name === 'string' && body.name.trim() ? body.name.trim().slice(0, 60) : 'Passkey';
+      tx(() => {
+        if (q('SELECT COUNT(*) AS n FROM passkeys WHERE user_id = ?').get(user.id).n >= MAX_PASSKEYS) {
+          fail(400, 'You have too many passkeys. Remove one first');
+        }
+        if (q('SELECT 1 FROM passkeys WHERE credential_id = ?').get(credentialId)) fail(409, 'That passkey is already added');
+        q('INSERT INTO passkeys VALUES (?,?,?,?,?,?,?)').run(
+          crypto.randomUUID(), credentialId, user.id, publicKey, encPriv, name, Date.now());
+      });
+      return {};
+    },
+    'GET /api/passkeys': async (req) => ({
+      rpId,
+      passkeys: q('SELECT id, credential_id, name, created_at FROM passkeys WHERE user_id = ? ORDER BY created_at')
+        .all(requireUser(req).id)
+        .map((p) => ({ id: p.id, credentialId: p.credential_id, name: p.name, createdAt: p.created_at })),
+    }),
+    'DELETE /api/passkeys/:id': async (req, _res, _body, id) => {
+      const user = requireUser(req);
+      if (!q('DELETE FROM passkeys WHERE id = ? AND user_id = ?').run(id, user.id).changes) fail(404, 'Passkey not found');
+      return {};
+    },
+    'POST /api/passkey-login/options': async (req) => {
+      limit(`challenge:${clientIp(req)}`, 120, 15 * 60_000);
+      return { challenge: newChallenge('login'), origin, rpId };
+    },
+    'POST /api/passkey-login': async (req, res, body) => {
+      limitAuth(req);
+      const authData = Buffer.from(b64(body.authData, 'passkey', 37, 4096), 'base64');
+      const clientData = Buffer.from(b64(body.clientData, 'passkey', 1, 4096), 'base64');
+      const signature = Buffer.from(b64(body.signature, 'passkey', 1, 1024), 'base64');
+      useChallenge(checkCeremony({ type: 'webauthn.get', clientData, authData, origin, rpId }), 'login');
+      const passkey = q('SELECT * FROM passkeys WHERE credential_id = ?').get(b64(body.credentialId, 'passkey', 1, 1023));
+      if (!passkey || !validSignature(Buffer.from(passkey.public_key, 'base64'), authData, clientData, signature)) {
+        fail(401, 'This passkey is no longer accepted here. Sign in with your password');
+      }
+      startSession(req, res, passkey.user_id);
+      return { user: self(q('SELECT * FROM users WHERE id = ?').get(passkey.user_id)), encPriv: passkey.enc_priv };
     },
     'POST /api/logout': async (req, res) => {
       q('DELETE FROM sessions WHERE token_hash = ?').run(sessionHash(req));
@@ -482,12 +596,13 @@ export function createApp({ dataDir, quotaBytes = 5 * 1024 ** 3, trustedProxies 
 
 if (process.argv[1] && fs.realpathSync(process.argv[1]) === fileURLToPath(import.meta.url)) {
   const port = Number(process.env.PORT ?? 3000);
+  const baseUrl = (process.env.BASE_URL ?? `http://localhost:${port}`).replace(/\/$/, '');
   const app = createApp({
+    origin: new URL(baseUrl).origin,
     dataDir: path.resolve(process.env.DATA_DIR ?? 'data'),
     quotaBytes: Number(process.env.QUOTA_MB ?? 5120) * 1024 * 1024,
     trustedProxies: Number(process.env.TRUSTED_PROXIES ?? 0),
   });
-  const baseUrl = (process.env.BASE_URL ?? `http://localhost:${port}`).replace(/\/$/, '');
   app.server.listen(port, process.env.HOST ?? '127.0.0.1', () => {
     console.log(`Photo Share is running at ${baseUrl}`);
     if (app.isEmpty()) {

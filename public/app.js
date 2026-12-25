@@ -103,8 +103,89 @@ async function signIn(user, pkcs8) {
   history.replaceState(null, '', '/');
 }
 
+// Passkeys -------------------------------------------------------------------------
+const passkeysSupported = () => 'PublicKeyCredential' in window;
+const NO_PRF = 'This browser or passkey provider cannot unlock encrypted photos with a passkey. Please use your password';
+const prf = { eval: { first: C.PASSKEY_PRF_INPUT } };
+const prfOutput = (credential) => credential.getClientExtensionResults().prf?.results?.first;
+// Asks the passkey manager to drop a passkey this site does not accept. Not all browsers have this.
+const discardPasskey = (rpId, credentialId) => PublicKeyCredential.signalUnknownCredential?.({
+  rpId, credentialId: credentialId.replaceAll('+', '-').replaceAll('/', '_').replaceAll('=', ''),
+})?.catch(console.warn);
+
+async function passkeyPrompt(run) {
+  try { return await run(); } catch (e) {
+    if (e.name === 'NotAllowedError' || e.name === 'AbortError') throw new Error('The passkey request was cancelled or timed out');
+    if (e.name === 'InvalidStateError') throw new Error('This device already has a passkey for your account');
+    throw e;
+  }
+}
+function checkOrigin(options) {
+  if (options.origin !== location.origin) throw new Error(`Passkeys only work at ${options.origin}`);
+}
+const getPasskey = (options, allowCredentials = []) => passkeyPrompt(() => navigator.credentials.get({
+  publicKey: {
+    challenge: C.fromB64Url(options.challenge), rpId: options.rpId, allowCredentials,
+    userVerification: 'required', extensions: { prf },
+  },
+}));
+
+async function addPasskey(user, { authKey, wrapKey, pkcs8 }) {
+  const options = await api('POST', '/api/passkeys/options', { currentAuthKey: authKey });
+  checkOrigin(options);
+  pkcs8 ??= await C.openPrivateKey(wrapKey, options.encPriv);
+  const credential = await passkeyPrompt(() => navigator.credentials.create({
+    publicKey: {
+      challenge: C.fromB64Url(options.challenge),
+      rp: { id: options.rpId, name: 'Photo Share' },
+      user: { id: new TextEncoder().encode(user.id), name: user.username, displayName: user.username },
+      pubKeyCredParams: [-7, -8, -257].map((alg) => ({ type: 'public-key', alg })),
+      authenticatorSelection: { residentKey: 'required', requireResidentKey: true, userVerification: 'required' },
+      excludeCredentials: options.existing.map((id) => ({ type: 'public-key', id: C.fromB64(id) })),
+      attestation: 'none',
+      extensions: { prf },
+    },
+  }));
+  try {
+    let secret = prfOutput(credential);
+    // Some devices only give the secret when signing in, so ask once more. The server never sees this response.
+    if (!secret && credential.getClientExtensionResults().prf?.enabled) {
+      secret = prfOutput(await getPasskey(options, [{ type: 'public-key', id: credential.rawId }]));
+    }
+    if (!secret) throw new Error(NO_PRF);
+    const { response } = credential;
+    const device = navigator.userAgent.match(/iPhone|iPad|Android|Windows|Mac|CrOS|Linux/)?.[0];
+    await api('POST', '/api/passkeys', {
+      authData: C.toB64(response.getAuthenticatorData()),
+      clientData: C.toB64(response.clientDataJSON),
+      publicKey: C.toB64(response.getPublicKey()),
+      encPriv: await C.sealPrivateKey(await C.deriveFromPasskey(secret), pkcs8),
+      name: device ? `Created on ${device.replace('CrOS', 'Chromebook')}` : 'Passkey',
+    });
+  } catch (e) {
+    discardPasskey(options.rpId, C.toB64(credential.rawId));
+    throw e;
+  }
+}
+async function signInWithPasskey() {
+  const options = await api('POST', '/api/passkey-login/options', {});
+  checkOrigin(options);
+  const credential = await getPasskey(options);
+  const secret = prfOutput(credential);
+  if (!secret) throw new Error(NO_PRF);
+  const { response } = credential;
+  const { user, encPriv } = await api('POST', '/api/passkey-login', {
+    credentialId: C.toB64(credential.rawId),
+    authData: C.toB64(response.authenticatorData),
+    clientData: C.toB64(response.clientDataJSON),
+    signature: C.toB64(response.signature),
+  });
+  await signIn(user, await C.openPrivateKey(await C.deriveFromPasskey(secret), encPriv));
+  await showApp();
+}
+
 // Signed-out screens -------------------------------------------------------------
-function authScreen({ title, intro, fields, action, busyLabel, onsubmit, links = [] }) {
+function authScreen({ title, intro, before, fields, action, busyLabel, onsubmit, links = [] }) {
   const error = h('p', { class: 'error', role: 'alert' });
   const button = h('button', { class: 'primary' }, action);
   const form = h('form', {
@@ -114,9 +195,9 @@ function authScreen({ title, intro, fields, action, busyLabel, onsubmit, links =
       const values = Object.fromEntries(new FormData(form));
       busy(button, busyLabel, () => onsubmit(values), (err) => { error.textContent = err.message; });
     },
-  }, h('h1', {}, title), intro && h('p', { class: 'muted' }, intro), fields, error, button, links);
+  }, h('h1', {}, title), intro && h('p', { class: 'muted' }, intro), before?.(error), fields, error, button, links);
   root.replaceChildren(h('main', { class: 'auth' }, h('p', { class: 'brand' }, 'Photo Share'), form));
-  form.querySelector('input')?.focus();
+  form.querySelector('input, button')?.focus();
 }
 const usernameField = () => field('Username', {
   name: 'username', required: true, maxLength: 32, autocomplete: 'username', autocapitalize: 'none', spellcheck: false,
@@ -144,6 +225,17 @@ async function passwordKeys(username, password) {
 function showLogin() {
   authScreen({
     title: 'Sign in',
+    before: (error) => passkeysSupported() && [
+      h('button', {
+        type: 'button',
+        class: 'primary',
+        onclick: (e) => {
+          error.textContent = '';
+          busy(e.currentTarget, 'Waiting for your passkey…', signInWithPasskey, (err) => { error.textContent = err.message; });
+        },
+      }, 'Sign in with a passkey'),
+      h('p', { class: 'divider' }, 'or use your password'),
+    ],
     fields: [usernameField(), field('Password', {
       name: 'password', type: 'password', required: true, autocomplete: 'current-password',
     })],
@@ -174,23 +266,41 @@ function showRegister(invite) {
       const { pkcs8, publicKey } = await C.generateIdentity();
       const code = C.newRecoveryCode();
       const recovery = await C.deriveFromRecoveryCode(code);
+      const sealed = await sealWithPassword(values.password, pkcs8);
       const { user } = await api('POST', '/api/register', {
-        invite, username: values.username, publicKey,
-        ...await sealWithPassword(values.password, pkcs8),
+        invite, username: values.username, publicKey, ...sealed,
         recoveryAuth: recovery.authKey,
         encPrivRecovery: await C.sealPrivateKey(recovery.wrapKey, pkcs8),
       });
       await signIn(user, pkcs8);
-      showRecoveryCode(code);
+      showRecoveryCode(code, () => offerPasskey(user, { authKey: sealed.authKey, pkcs8 }));
     },
     links: [h('button', { type: 'button', class: 'link', onclick: showLogin }, 'I already have an account')],
   });
 }
 
-function showRecoveryCode(code) {
+async function offerPasskey(user, keys) {
+  const capabilities = passkeysSupported() && await PublicKeyCredential.getClientCapabilities?.().catch(() => null);
+  if (capabilities === false || capabilities?.['extension:prf'] === false) return showApp();
+  authScreen({
+    title: 'Skip the password next time',
+    intro: 'Create a passkey to sign in with your fingerprint, face or device PIN. Your password still works as a backup.',
+    fields: [],
+    action: 'Create a passkey',
+    busyLabel: 'Waiting for your device…',
+    onsubmit: async () => {
+      await addPasskey(user, keys);
+      await showApp();
+      toast('Passkey added');
+    },
+    links: [h('button', { type: 'button', class: 'link', onclick: (e) => busy(e.currentTarget, null, showApp) }, 'Not now')],
+  });
+}
+
+function showRecoveryCode(code, next) {
   authScreen({
     title: 'Save your recovery code',
-    intro: 'This is the only way back in if you forget your password. Nobody, including the person who runs this '
+    intro: 'If you forget your password, this code is the only way to reset it. Nobody, including the person who runs this '
       + 'site, can reset it for you. It will not be shown again.',
     fields: [
       h('code', { class: 'recovery' }, code),
@@ -201,7 +311,7 @@ function showRecoveryCode(code) {
       h('label', { class: 'check' }, h('input', { type: 'checkbox', required: true }), 'I have saved it somewhere safe'),
     ],
     action: 'Continue',
-    onsubmit: showApp,
+    onsubmit: next,
   });
 }
 
@@ -586,6 +696,58 @@ function peopleView() {
         + 'next to their name matches “Your security code” on their Account page.')));
 }
 
+function passkeySection() {
+  const list = h('div', {}, h('p', { class: 'muted' }, 'Loading…'));
+  const load = async () => {
+    const { rpId, passkeys } = await api('GET', '/api/passkeys');
+    list.replaceChildren(passkeys.length ? h('ul', { class: 'people' }, passkeys.map((p) => h('li', {},
+      h('div', {}, h('strong', {}, p.name), h('span', { class: 'muted small' }, `Added ${formatDate(p.createdAt)}`)),
+      h('button', {
+        class: 'danger',
+        'aria-label': `Remove passkey: ${p.name}, added ${formatDate(p.createdAt)}`,
+        onclick: (e) => {
+          if (!confirm('Remove this passkey? You will no longer be able to sign in with it.')) return;
+          busy(e.currentTarget, null, async () => {
+            await api('DELETE', `/api/passkeys/${p.id}`);
+            if (passkeysSupported()) discardPasskey(rpId, p.credentialId);
+            await load();
+          });
+        },
+      }, 'Remove')))) : h('p', { class: 'muted' }, 'You have no passkeys yet.'));
+  };
+  load().catch((e) => list.replaceChildren(h('p', { class: 'error' }, e.message)));
+  return h('section', {},
+    h('h2', {}, 'Passkeys'),
+    h('p', { class: 'muted' }, 'Sign in with your fingerprint, face or device PIN. Passkeys keep working when you change '
+      + 'your password, so remove any you do not recognise.'),
+    list,
+    passkeysSupported() ? h('button', { onclick: () => passkeyDialog(load) }, 'Add a passkey')
+      : h('p', { class: 'muted' }, 'This browser does not support passkeys.'));
+}
+function passkeyDialog(onadded) {
+  const error = h('p', { class: 'error', role: 'alert' });
+  const submit = h('button', { class: 'primary' }, 'Continue');
+  const password = field('Your password', {
+    name: 'password', type: 'password', required: true, autocomplete: 'current-password',
+  });
+  const dialog = openDialog('sheet', h('form', {
+    onsubmit: (e) => {
+      e.preventDefault();
+      error.textContent = '';
+      busy(submit, 'Waiting for your device…', async () => {
+        await addPasskey(me, await passwordKeys(me.username, password.querySelector('input').value));
+        dialog.close();
+        toast('Passkey added');
+        await onadded();
+      }, (err) => { error.textContent = err.message; });
+    },
+  },
+  h('h2', {}, 'Add a passkey'),
+  h('p', { class: 'muted' }, 'Enter your password so the passkey can be allowed to unlock your photos.'),
+  password, error,
+  h('div', { class: 'actions' }, h('button', { type: 'button', onclick: () => dialog.close() }, 'Cancel'), submit)));
+}
+
 function accountView() {
   const error = h('p', { class: 'error', role: 'alert' });
   const button = h('button', {}, 'Change password');
@@ -618,6 +780,7 @@ function accountView() {
         location.reload();
       }),
     }, 'Sign out'),
+    passkeySection(),
     h('section', {}, h('h2', {}, 'Change password'), form));
 }
 

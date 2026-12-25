@@ -4,6 +4,7 @@
 //                                       -> wrapKey (never leaves the browser)
 //   wrapKey       encrypts the user's RSA private key; the server stores only the ciphertext
 //   recovery code does the same job as the password, for a second copy of the private key
+//   passkey       does it too: its PRF extension gives a secret that only the passkey can produce
 //   photo         encrypted with its own random AES key; that key is encrypted once per recipient
 const subtle = globalThis.crypto.subtle;
 const PBKDF2_ITERATIONS = 600_000;
@@ -19,6 +20,7 @@ export function toB64(buf) {
   for (let i = 0; i < bytes.length; i += 0x8000) s += String.fromCharCode(...bytes.subarray(i, i + 0x8000));
   return btoa(s);
 }
+export const fromB64Url = (s) => fromB64(s.replaceAll('-', '+').replaceAll('_', '/'));
 export const fromB64 = (s) => Uint8Array.from(atob(s), (c) => c.charCodeAt(0));
 
 async function splitSecret(ikm, label) {
@@ -40,6 +42,8 @@ export async function deriveFromPassword(password, saltB64) {
 export function deriveFromRecoveryCode(code) {
   return splitSecret(utf8(code.toUpperCase().replace(/[^A-Z0-9]/g, '')), 'recovery');
 }
+export const PASSKEY_PRF_INPUT = utf8('photo-share passkey v1');
+export const deriveFromPasskey = async (prfOutput) => (await splitSecret(prfOutput, 'passkey')).wrapKey;
 export function newRecoveryCode() {
   const chars = Array.from(randomBytes(32), (b) => ALPHABET[b & 31]).join(''); // 160 bits
   return chars.match(/.{4}/g).join('-');
