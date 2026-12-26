@@ -238,7 +238,7 @@ async function deliverOnce() {
   retry.clear();
   const due = (r) => r.state === 'queued' || (r.state === 'waiting' && (again.has('everyone') || again.has(r.id)));
   const jobs = new Map(); // person id -> photo ids
-  const photos = (await store.listPhotos(ctx.me.id)).filter((p) => p.mine);
+  const photos = (await store.listPhotos(ctx.me.id)).filter((p) => p.mine).sort((x, y) => x.createdAt - y.createdAt);
   for (const p of photos) for (const r of p.recipients.filter(due)) jobs.set(r.id, [...(jobs.get(r.id) ?? []), p.id]);
   if (!jobs.size) return;
 
