@@ -97,20 +97,22 @@ export async function wrapPhotoKey(raw, publicKeyB64) {
 export const unwrapPhotoKey = async (wrapped, privateKey) =>
   new Uint8Array(await subtle.decrypt(RSA, privateKey, fromB64(wrapped)));
 
-export async function buildUpload({ id, meta, thumb, full, recipients }) {
+// Encrypts a photo once. `key` is the photo key, wrapped for the sender's own copy.
+export async function sealPhoto({ id, meta, thumb, full, publicKey }) {
   const raw = newPhotoKey();
   const key = await importPhotoKey(raw);
-  const encThumb = await encrypt(key, thumb, `thumb:${id}`);
-  const encFull = await encrypt(key, full, `full:${id}`);
-  const header = utf8(JSON.stringify({
-    id,
+  return {
+    key: await wrapPhotoKey(raw, publicKey),
     meta: toB64(await encrypt(key, utf8(JSON.stringify(meta)), `meta:${id}`)),
-    thumbSize: encThumb.length,
-    keys: await Promise.all(recipients.map(async (r) => ({ userId: r.id, key: await wrapPhotoKey(raw, r.publicKey) }))),
-  }));
+    thumb: await encrypt(key, thumb, `thumb:${id}`),
+    full: await encrypt(key, full, `full:${id}`),
+  };
+}
+export function packDrop(header, thumb, full) {
+  const json = utf8(JSON.stringify({ ...header, thumbSize: thumb.byteLength }));
   const length = new Uint8Array(4);
-  new DataView(length.buffer).setUint32(0, header.length);
-  return new Blob([length, header, encThumb, encFull]);
+  new DataView(length.buffer).setUint32(0, json.length);
+  return new Blob([length, json, thumb, full]);
 }
 export async function openMeta(key, id, meta) {
   return JSON.parse(new TextDecoder().decode(await decrypt(key, fromB64(meta), `meta:${id}`)));

@@ -1,5 +1,6 @@
-// HTTP server: accounts, access control and storage of encrypted blobs.
+// HTTP server: accounts, introductions between browsers, and a temporary drop-off for encrypted photos.
 // It never receives a password, a private key or an unencrypted photo.
+import dgram from 'node:dgram';
 import http from 'node:http';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
@@ -13,6 +14,10 @@ const STATIC = {
   '/': ['index.html', 'text/html; charset=utf-8'],
   '/app.js': ['app.js', 'text/javascript; charset=utf-8'],
   '/crypto.js': ['crypto.js', 'text/javascript; charset=utf-8'],
+  '/api.js': ['api.js', 'text/javascript; charset=utf-8'],
+  '/courier.js': ['courier.js', 'text/javascript; charset=utf-8'],
+  '/direct.js': ['direct.js', 'text/javascript; charset=utf-8'],
+  '/store.js': ['store.js', 'text/javascript; charset=utf-8'],
   '/style.css': ['style.css', 'text/css; charset=utf-8'],
   '/icon.svg': ['icon.svg', 'image/svg+xml'],
 };
@@ -31,6 +36,9 @@ const SECURITY_HEADERS = {
 const DAY = 86_400_000;
 const SESSION_MS = 14 * DAY;
 const INVITE_MS = 7 * DAY;
+const DROP_MS = 7 * DAY;
+const RECORD_MS = 30 * DAY; // how long delivery results are kept for the sender
+const MAX_STREAMS = 10; // live connections per person
 const CHALLENGE_MS = 5 * 60_000;
 const MAX_PASSKEYS = 20;
 const MAX_JSON = 256 * 1024;
@@ -128,7 +136,7 @@ function parseJson(buf) {
   return value;
 }
 
-export function createApp({ dataDir, quotaBytes = 5 * 1024 ** 3, trustedProxies = 0, origin }) {
+export function createApp({ dataDir, quotaBytes = 1024 ** 3, trustedProxies = 0, origin, iceServers = [], dropMs = DROP_MS }) {
   const rpId = new URL(origin).hostname;
   const blobDir = path.join(dataDir, 'blobs');
   fs.mkdirSync(blobDir, { recursive: true, mode: 0o700 });
@@ -152,17 +160,29 @@ export function createApp({ dataDir, quotaBytes = 5 * 1024 ** 3, trustedProxies 
       public_key TEXT NOT NULL, enc_priv TEXT NOT NULL, name TEXT NOT NULL, created_at INTEGER NOT NULL);
     CREATE INDEX IF NOT EXISTS passkeys_user ON passkeys(user_id);
     CREATE TABLE IF NOT EXISTS invites (code_hash TEXT PRIMARY KEY, expires_at INTEGER NOT NULL);
-    CREATE TABLE IF NOT EXISTS photos (
-      id TEXT PRIMARY KEY, blob TEXT NOT NULL UNIQUE,
+    -- Photos waiting to be collected. The blob is deleted when nobody is left to collect it, or at expires_at;
+    -- the row stays for RECORD_MS so the sender can learn what happened.
+    CREATE TABLE IF NOT EXISTS drops (
+      id TEXT PRIMARY KEY, photo_id TEXT NOT NULL, blob TEXT UNIQUE,
       owner_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
-      meta TEXT NOT NULL, bytes INTEGER NOT NULL, created_at INTEGER NOT NULL);
-    CREATE INDEX IF NOT EXISTS photos_owner ON photos(owner_id);
-    -- One row per person who can open a photo, the owner included.
-    CREATE TABLE IF NOT EXISTS shares (
-      photo_id TEXT NOT NULL REFERENCES photos(id) ON DELETE CASCADE,
+      meta TEXT NOT NULL, thumb_size INTEGER NOT NULL, bytes INTEGER NOT NULL,
+      created_at INTEGER NOT NULL, expires_at INTEGER NOT NULL);
+    CREATE INDEX IF NOT EXISTS drops_owner ON drops(owner_id);
+    CREATE TABLE IF NOT EXISTS deliveries (
+      drop_id TEXT NOT NULL REFERENCES drops(id) ON DELETE CASCADE,
       user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
-      wrapped_key TEXT NOT NULL, PRIMARY KEY (photo_id, user_id));
-    CREATE INDEX IF NOT EXISTS shares_user ON shares(user_id);
+      wrapped_key TEXT NOT NULL,
+      state TEXT NOT NULL CHECK (state IN ('pending', 'delivered', 'cancelled', 'expired')),
+      PRIMARY KEY (drop_id, user_id));
+    CREATE INDEX IF NOT EXISTS deliveries_user ON deliveries(user_id, state);
+    -- Requests from a sender asking a recipient's app to delete a photo it already received.
+    CREATE TABLE IF NOT EXISTS recalls (
+      photo_id TEXT NOT NULL,
+      owner_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+      user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+      done INTEGER NOT NULL, created_at INTEGER NOT NULL,
+      PRIMARY KEY (photo_id, owner_id, user_id));
+    CREATE INDEX IF NOT EXISTS recalls_user ON recalls(user_id);
   `);
   const statements = new Map();
   const q = (sql) => {
@@ -177,10 +197,17 @@ export function createApp({ dataDir, quotaBytes = 5 * 1024 ** 3, trustedProxies 
   q("INSERT OR IGNORE INTO config VALUES ('salt_secret', ?)").run(token());
   const saltSecret = q("SELECT value FROM config WHERE key = 'salt_secret'").get().value;
 
-  const blobPath = (blob, kind) => path.join(blobDir, `${blob}.${kind}`);
-  const removeBlobs = (blobs) => {
-    for (const b of blobs) for (const k of ['thumb', 'full']) fs.rmSync(blobPath(b, k), { force: true });
-  };
+  const blobPath = (blob) => path.join(blobDir, `${blob}.drop`);
+  const removeBlob = (blob) => fs.rmSync(blobPath(blob), { force: true });
+  // Deletes the stored data of every drop that nobody is waiting for any more.
+  function clearFinishedDrops() {
+    const done = q(`SELECT id, blob FROM drops WHERE blob IS NOT NULL AND NOT EXISTS
+                    (SELECT 1 FROM deliveries WHERE drop_id = drops.id AND state = 'pending')`).all();
+    for (const d of done) {
+      removeBlob(d.blob);
+      q("UPDATE drops SET blob = NULL, meta = '' WHERE id = ?").run(d.id);
+    }
+  }
   const findUser = (name) => q('SELECT * FROM users WHERE username = ?').get(name);
   const isEmpty = () => !q('SELECT 1 FROM users LIMIT 1').get();
 
@@ -228,12 +255,36 @@ export function createApp({ dataDir, quotaBytes = 5 * 1024 ** 3, trustedProxies 
     }
     return req.socket.remoteAddress;
   }
+  // Live connections (server-sent events) -------------------------------------
+  const streams = new Map(); // connection id -> { userId, session, expires, res }, oldest first
+  const waiting = new Map(); // offline user id -> ids of the people who tried to reach them
+  const streamsOf = (userId) => [...streams.entries()].filter(([, s]) => s.userId === userId);
+  const write = (stream, event, data = {}) => stream.res.write(`event: ${event}\ndata: ${JSON.stringify(data)}\n\n`);
+  const push = (userId, event, data) => { for (const [, s] of streamsOf(userId)) write(s, event, data); };
+  function closeStreams(match) {
+    for (const [id, s] of streams) if (match(s)) { streams.delete(id); s.res.end(); }
+  }
+  const heartbeat = setInterval(() => { for (const s of streams.values()) s.res.write(':\n\n'); }, 25_000);
+  heartbeat.unref();
+
+  function expireDrops(now) {
+    const owners = q(`SELECT DISTINCT d.owner_id AS id FROM drops d JOIN deliveries v ON v.drop_id = d.id
+                      WHERE d.expires_at <= ? AND v.state = 'pending'`).all(now);
+    q(`UPDATE deliveries SET state = 'expired', wrapped_key = '' WHERE state = 'pending'
+       AND drop_id IN (SELECT id FROM drops WHERE expires_at <= ?)`).run(now);
+    clearFinishedDrops();
+    q('DELETE FROM drops WHERE created_at < ? AND blob IS NULL').run(now - RECORD_MS);
+    q('DELETE FROM recalls WHERE created_at < ?').run(now - RECORD_MS);
+    for (const o of owners) push(o.id, 'sync');
+  }
   const cleanup = () => {
     const now = Date.now();
     for (const [k, h] of hits) if (h.reset < now) hits.delete(k);
     for (const [k, c] of challenges) if (c.expires < now) challenges.delete(k);
     q('DELETE FROM sessions WHERE expires_at < ?').run(now);
     q('DELETE FROM invites WHERE expires_at < ?').run(now);
+    closeStreams((s) => s.expires < now);
+    expireDrops(now);
   };
   cleanup();
   const timer = setInterval(cleanup, 10 * 60_000);
@@ -268,17 +319,11 @@ export function createApp({ dataDir, quotaBytes = 5 * 1024 ** 3, trustedProxies 
   }
   const self = (u) => ({ id: u.id, username: u.username, isAdmin: !!u.is_admin });
 
-  function shareKeys(list) {
-    if (!Array.isArray(list) || list.length > 500) fail(400, 'Invalid recipients');
-    return list.map((k) => {
-      if (!UUID.test(k?.userId) || !q('SELECT 1 FROM users WHERE id = ?').get(k.userId)) {
-        fail(400, 'One of those people no longer has an account');
-      }
-      return { userId: k.userId, key: b64(k.key, 'photo key', WRAPPED_KEY_BYTES) };
-    });
-  }
-  const ownPhoto = (id, user) =>
-    q('SELECT * FROM photos WHERE id = ? AND owner_id = ?').get(id, user.id) ?? fail(404, 'Photo not found');
+  const member = (id) => {
+    if (!UUID.test(id) || !q('SELECT 1 FROM users WHERE id = ?').get(id)) fail(404, 'That person no longer has an account');
+    return id;
+  };
+  const photoId = (id) => (UUID.test(id) ? id : fail(400, 'Invalid photo'));
 
   // Routes --------------------------------------------------------------------
   const routes = {
@@ -344,6 +389,7 @@ export function createApp({ dataDir, quotaBytes = 5 * 1024 ** 3, trustedProxies 
         q('UPDATE users SET salt = ?, auth_hash = ?, enc_priv = ? WHERE id = ?').run(c.salt, hash, c.encPriv, user.id);
         q('DELETE FROM sessions WHERE user_id = ?').run(user.id);
       });
+      closeStreams((s) => s.userId === user.id);
       startSession(req, res, user.id);
       return { user: self(user) };
     },
@@ -363,6 +409,7 @@ export function createApp({ dataDir, quotaBytes = 5 * 1024 ** 3, trustedProxies 
         q('UPDATE users SET salt = ?, auth_hash = ?, enc_priv = ? WHERE id = ?').run(c.salt, hash, c.encPriv, user.id);
         q('DELETE FROM sessions WHERE user_id = ?').run(user.id);
       });
+      closeStreams((s) => s.userId === user.id);
       startSession(req, res, user.id);
       return {};
     },
@@ -430,7 +477,9 @@ export function createApp({ dataDir, quotaBytes = 5 * 1024 ** 3, trustedProxies 
       return { user: self(q('SELECT * FROM users WHERE id = ?').get(passkey.user_id)), encPriv: passkey.enc_priv };
     },
     'POST /api/logout': async (req, res) => {
-      q('DELETE FROM sessions WHERE token_hash = ?').run(sessionHash(req));
+      const session = sessionHash(req);
+      q('DELETE FROM sessions WHERE token_hash = ?').run(session);
+      closeStreams((s) => s.session === session);
       setCookie(req, res, '', 0);
       return {};
     },
@@ -445,102 +494,171 @@ export function createApp({ dataDir, quotaBytes = 5 * 1024 ** 3, trustedProxies 
     'DELETE /api/users/:id': async (req, _res, _body, id) => {
       const admin = requireAdmin(req);
       if (id === admin.id) fail(400, 'You cannot remove your own administrator account');
-      const blobs = q('SELECT blob FROM photos WHERE owner_id = ?').all(id).map((r) => r.blob);
+      const blobs = q('SELECT blob FROM drops WHERE owner_id = ? AND blob IS NOT NULL').all(id).map((r) => r.blob);
       if (!q('DELETE FROM users WHERE id = ?').run(id).changes) fail(404, 'Person not found');
-      removeBlobs(blobs);
+      blobs.forEach(removeBlob);
+      clearFinishedDrops(); // they may have been the last person a drop was waiting for
+      closeStreams((s) => s.userId === id);
       return {};
     },
     'POST /api/invites': async (req) => {
       requireAdmin(req);
       return { code: createInvite() };
     },
-    'GET /api/photos': async (req) => {
+    // Live updates: 'hello' on connecting, 'sync' when GET /api/sync has news, 'online' when someone
+    // this person tried to reach connects, and 'signal' to set up a direct connection.
+    'GET /api/events': async (req, res) => {
       const user = requireUser(req);
-      const recipients = new Map();
-      for (const r of q(`SELECT s.photo_id, s.user_id FROM shares s JOIN photos p ON p.id = s.photo_id
-                         WHERE p.owner_id = ? AND s.user_id <> p.owner_id`).all(user.id)) {
-        if (!recipients.has(r.photo_id)) recipients.set(r.photo_id, []);
-        recipients.get(r.photo_id).push(r.user_id);
+      const session = sessionHash(req);
+      const mine = streamsOf(user.id);
+      if (mine.length >= MAX_STREAMS) closeStreams((s) => s === mine[0][1]);
+      const conn = crypto.randomUUID();
+      const { expires_at: expires } = q('SELECT expires_at FROM sessions WHERE token_hash = ?').get(session);
+      const stream = { userId: user.id, session, expires, res };
+      res.writeHead(200, { 'Content-Type': 'text/event-stream', 'X-Accel-Buffering': 'no' });
+      streams.set(conn, stream);
+      res.on('close', () => streams.delete(conn));
+      write(stream, 'hello', { conn, iceServers });
+      const callers = waiting.get(user.id) ?? [];
+      waiting.delete(user.id);
+      for (const caller of callers) push(caller, 'online', { userId: user.id });
+    },
+    // Passes a connection offer or answer to someone else's browser. Photos never travel this way.
+    'POST /api/signal': async (req, _res, body) => {
+      const user = requireUser(req);
+      limit(`signal:${user.id}`, 300, 60_000);
+      const to = member(body.to);
+      const { type, sdp } = body.data ?? {};
+      if (!UUID.test(body.session) || !['offer', 'answer', 'decline'].includes(type)
+        || (type !== 'decline' && (typeof sdp !== 'string' || sdp.length > 32_768))) fail(400, 'Invalid signal');
+      // An answer names the exact connection; an offer goes to the one opened most recently.
+      const target = body.conn ? streams.get(body.conn) : streamsOf(to).at(-1)?.[1];
+      if (!target || target.userId !== to) {
+        if (type === 'offer') {
+          if (!waiting.has(to)) waiting.set(to, new Set());
+          waiting.get(to).add(user.id);
+        }
+        return { online: false };
       }
+      const from = streams.get(body.from);
+      if (from?.userId !== user.id) fail(400, 'Invalid signal');
+      write(target, 'signal', { from: user.id, conn: body.from, session: body.session, data: { type, sdp } });
+      return { online: true };
+    },
+    'GET /api/sync': async (req) => {
+      const user = requireUser(req);
       return {
-        photos: q(`SELECT p.*, s.wrapped_key, u.username AS owner FROM shares s
-                   JOIN photos p ON p.id = s.photo_id JOIN users u ON u.id = p.owner_id
-                   WHERE s.user_id = ? ORDER BY p.created_at DESC, p.rowid DESC`).all(user.id).map((p) => ({
-          id: p.id, owner: p.owner, mine: p.owner_id === user.id, createdAt: p.created_at,
-          meta: p.meta, key: p.wrapped_key,
-          // Only the owner learns who else a photo was shared with.
-          ...(p.owner_id === user.id && { recipients: recipients.get(p.id) ?? [] }),
-        })),
+        inbox: q(`SELECT d.id AS dropId, d.photo_id AS photoId, d.meta, d.thumb_size AS thumbSize, v.wrapped_key AS key,
+                    u.id AS fromId, u.username AS fromName
+                  FROM deliveries v JOIN drops d ON d.id = v.drop_id JOIN users u ON u.id = d.owner_id
+                  WHERE v.user_id = ? AND v.state = 'pending' AND d.expires_at > ? ORDER BY d.created_at`)
+          .all(user.id, Date.now()),
+        outbox: q(`SELECT v.drop_id AS dropId, d.photo_id AS photoId, v.user_id AS userId, v.state
+                   FROM deliveries v JOIN drops d ON d.id = v.drop_id WHERE d.owner_id = ?`).all(user.id),
+        recalls: q('SELECT photo_id AS photoId, owner_id AS fromId FROM recalls WHERE user_id = ? AND done = 0').all(user.id),
+        recalled: q('SELECT photo_id AS photoId, user_id AS userId FROM recalls WHERE owner_id = ? AND done = 1').all(user.id),
       };
     },
     // Body: 4-byte big-endian header length, JSON header, thumbnail, full image.
-    'POST /api/photos': async (req) => {
+    // The browser picks the id, so repeating an upload whose reply was lost is harmless.
+    'POST /api/drops': async (req) => {
       const user = requireUser(req);
       const buf = await readBody(req, MAX_UPLOAD);
       const headerLen = buf.length >= 4 ? buf.readUInt32BE(0) : 0;
       if (!headerLen || headerLen > MAX_JSON || 4 + headerLen > buf.length) fail(400, 'Invalid upload');
       const header = parseJson(buf.subarray(4, 4 + headerLen));
       const data = buf.subarray(4 + headerLen);
-      if (!UUID.test(header.id)) fail(400, 'Invalid upload');
+      if (!UUID.test(header.dropId)) fail(400, 'Invalid upload');
+      const photo = photoId(header.photoId);
       const meta = b64(header.meta, 'details', 28, 8192);
       if (!Number.isInteger(header.thumbSize) || header.thumbSize < 28 || data.length - header.thumbSize < 28) {
         fail(400, 'Invalid upload');
       }
+      if (!Array.isArray(header.keys) || !header.keys.length || header.keys.length > 500) fail(400, 'Invalid recipients');
       const blob = crypto.randomUUID();
+      let recipients;
       try {
-        const opts = { flag: 'wx', mode: 0o600 };
-        await fs.promises.writeFile(blobPath(blob, 'thumb'), data.subarray(0, header.thumbSize), opts);
-        await fs.promises.writeFile(blobPath(blob, 'full'), data.subarray(header.thumbSize), opts);
-        tx(() => {
-          const keys = shareKeys(header.keys);
-          if (!keys.some((k) => k.userId === user.id)) fail(400, 'Invalid upload');
-          if (q('SELECT 1 FROM photos WHERE id = ?').get(header.id)) fail(409, 'Already uploaded');
-          const used = q('SELECT COALESCE(SUM(bytes), 0) AS n FROM photos WHERE owner_id = ?').get(user.id).n;
-          if (used + data.length > quotaBytes) fail(413, 'Your storage is full. Delete some photos first');
-          q('INSERT INTO photos VALUES (?,?,?,?,?,?)').run(header.id, blob, user.id, meta, data.length, Date.now());
-          for (const k of keys) q('INSERT OR REPLACE INTO shares VALUES (?,?,?)').run(header.id, k.userId, k.key);
+        await fs.promises.writeFile(blobPath(blob), data, { flag: 'wx', mode: 0o600 });
+        recipients = tx(() => {
+          const existing = q('SELECT owner_id FROM drops WHERE id = ?').get(header.dropId);
+          if (existing) return existing.owner_id === user.id ? null : fail(409, 'Already uploaded');
+          const keys = header.keys.map((k) => {
+            if (k?.userId === user.id) fail(400, 'Invalid recipients');
+            return { userId: member(k?.userId), key: b64(k.key, 'photo key', WRAPPED_KEY_BYTES) };
+          });
+          const used = q('SELECT COALESCE(SUM(bytes), 0) AS n FROM drops WHERE owner_id = ? AND blob IS NOT NULL').get(user.id).n;
+          if (used + data.length > quotaBytes) {
+            fail(413, 'Too many of your photos are waiting in the drop-off. Try again when some have been collected');
+          }
+          const now = Date.now();
+          q('INSERT INTO drops VALUES (?,?,?,?,?,?,?,?,?)').run(
+            header.dropId, photo, blob, user.id, meta, header.thumbSize, data.length, now, now + dropMs);
+          for (const k of keys) q("INSERT OR REPLACE INTO deliveries VALUES (?,?,?,'pending')").run(header.dropId, k.userId, k.key);
+          return keys.map((k) => k.userId);
         });
       } catch (e) {
-        removeBlobs([blob]);
+        removeBlob(blob);
         throw e;
       }
-      return { id: header.id };
+      if (!recipients) removeBlob(blob);
+      for (const r of recipients ?? []) push(r, 'sync');
+      return {};
     },
-    'GET /api/photos/:id/:sub': async (req, res, _body, id, kind) => {
+    'GET /api/drops/:id': async (req, res, _body, id) => {
       const user = requireUser(req);
-      if (kind !== 'thumb' && kind !== 'full') fail(404, 'Not found');
-      const p = q(`SELECT p.blob FROM photos p JOIN shares s ON s.photo_id = p.id
-                   WHERE p.id = ? AND s.user_id = ?`).get(id, user.id) ?? fail(404, 'Photo not found');
-      const data = await fs.promises.readFile(blobPath(p.blob, kind));
+      const d = q(`SELECT d.blob FROM drops d JOIN deliveries v ON v.drop_id = d.id
+                   WHERE d.id = ? AND v.user_id = ? AND v.state = 'pending' AND d.expires_at > ?`)
+        .get(id, user.id, Date.now()) ?? fail(404, 'Photo not found');
+      const data = await fs.promises.readFile(blobPath(d.blob)).catch((e) => {
+        if (e.code === 'ENOENT') fail(404, 'Photo not found'); // cancelled a moment ago
+        throw e;
+      });
       res.writeHead(200, { 'Content-Type': 'application/octet-stream', 'Content-Length': data.length });
       res.end(data);
     },
-    'PUT /api/photos/:id/:sub': async (req, _res, body, id, sub) => {
+    // The recipient has saved the photo. 404 means it was cancelled or expired first.
+    'POST /api/drops/:id/ack': async (req, _res, _body, id) => {
       const user = requireUser(req);
-      if (sub !== 'recipients') fail(404, 'Not found');
-      ownPhoto(id, user);
-      if (!Array.isArray(body.remove) || body.remove.some((r) => !UUID.test(r) || r === user.id)) {
-        fail(400, 'Invalid recipients');
-      }
-      tx(() => {
-        for (const r of body.remove) q('DELETE FROM shares WHERE photo_id = ? AND user_id = ?').run(id, r);
-        for (const k of shareKeys(body.add)) {
-          if (k.userId === user.id) fail(400, 'Invalid recipients');
-          q('INSERT OR REPLACE INTO shares VALUES (?,?,?)').run(id, k.userId, k.key);
-        }
-      });
-      return {};
-    },
-    // The owner deletes the photo for everyone; a recipient only drops their own access.
-    'DELETE /api/photos/:id': async (req, _res, _body, id) => {
-      const user = requireUser(req);
-      const p = q('SELECT blob FROM photos WHERE id = ? AND owner_id = ?').get(id, user.id);
-      if (p) {
-        q('DELETE FROM photos WHERE id = ?').run(id);
-        removeBlobs([p.blob]);
-      } else if (!q('DELETE FROM shares WHERE photo_id = ? AND user_id = ?').run(id, user.id).changes) {
+      const { changes } = q(`UPDATE deliveries SET state = 'delivered', wrapped_key = '' WHERE drop_id = ? AND user_id = ?
+        AND state = 'pending' AND EXISTS (SELECT 1 FROM drops WHERE id = drop_id AND expires_at > ?)`).run(id, user.id, Date.now());
+      if (changes) {
+        clearFinishedDrops();
+        push(q('SELECT owner_id FROM drops WHERE id = ?').get(id).owner_id, 'sync');
+      } else if (!q("SELECT 1 FROM deliveries WHERE drop_id = ? AND user_id = ? AND state = 'delivered'").get(id, user.id)) {
         fail(404, 'Photo not found');
       }
+      return {};
+    },
+    'POST /api/drops/:id/cancel': async (req, _res, body, id) => {
+      const user = requireUser(req);
+      const who = String(body.userId);
+      const row = q(`SELECT v.state FROM deliveries v JOIN drops d ON d.id = v.drop_id
+                     WHERE d.id = ? AND d.owner_id = ? AND v.user_id = ?`).get(id, user.id, who) ?? fail(404, 'Photo not found');
+      if (row.state === 'delivered') fail(409, 'It has already been delivered');
+      if (row.state === 'pending') {
+        q("UPDATE deliveries SET state = 'cancelled', wrapped_key = '' WHERE drop_id = ? AND user_id = ?").run(id, who);
+        clearFinishedDrops();
+      }
+      return {};
+    },
+    'POST /api/recalls': async (req, _res, body) => {
+      const user = requireUser(req);
+      const photo = photoId(body.photoId);
+      const to = member(body.userId);
+      if (body.withdraw) {
+        q('DELETE FROM recalls WHERE photo_id = ? AND owner_id = ? AND user_id = ?').run(photo, user.id, to);
+      } else {
+        limit(`recall:${user.id}`, 1000, 60 * 60_000);
+        q('INSERT OR REPLACE INTO recalls VALUES (?,?,?,0,?)').run(photo, user.id, to, Date.now());
+        push(to, 'sync');
+      }
+      return {};
+    },
+    'POST /api/recalls/done': async (req, _res, body) => {
+      const user = requireUser(req);
+      const from = String(body.fromId);
+      if (q('UPDATE recalls SET done = 1 WHERE photo_id = ? AND owner_id = ? AND user_id = ?')
+        .run(photoId(body.photoId), from, user.id).changes) push(from, 'sync');
       return {};
     },
   };
@@ -561,17 +679,14 @@ export function createApp({ dataDir, quotaBytes = 5 * 1024 ** 3, trustedProxies 
     res.setHeader('Cache-Control', 'private, no-store');
     // CSRF: other sites cannot send this header without a CORS preflight, which we never grant.
     if (req.method !== 'GET' && req.headers['x-photo-share'] !== '1') fail(403, 'Request refused');
-    const [, , resource, id, sub] = pathname.split('/');
+    const [, , resource, id, ...rest] = pathname.split('/');
     let route = routes[`${req.method} ${pathname}`];
-    if (!route && UUID.test(id)) {
-      const pattern = `/api/${resource}/:id${sub ? '/:sub' : ''}`;
-      if (pathname === `/api/${resource}/${id}${sub ? `/${sub}` : ''}`) route = routes[`${req.method} ${pattern}`];
-    }
+    if (!route && UUID.test(id)) route = routes[`${req.method} ${['/api', resource, ':id', ...rest].join('/')}`];
     if (!route) fail(404, 'Not found');
-    const isUpload = req.method === 'POST' && pathname === '/api/photos';
+    const isUpload = req.method === 'POST' && pathname === '/api/drops';
     const hasJson = !isUpload && (req.method === 'POST' || req.method === 'PUT');
     const body = hasJson ? parseJson(await readBody(req, MAX_JSON)) : null;
-    const result = await route(req, res, body, id, sub);
+    const result = await route(req, res, body, id);
     if (result) {
       res.setHeader('Content-Type', 'application/json');
       res.end(JSON.stringify(result));
@@ -589,27 +704,61 @@ export function createApp({ dataDir, quotaBytes = 5 * 1024 ** 3, trustedProxies 
       res.end(JSON.stringify({ error: status === 500 ? 'Something went wrong on the server' : e.message }));
     });
   });
-  server.on('close', () => { clearInterval(timer); db.close(); });
+  server.on('close', () => { clearInterval(timer); clearInterval(heartbeat); db.close(); });
+  const legacy = q("SELECT 1 FROM sqlite_master WHERE name = 'photos'").get() && db.prepare('SELECT COUNT(*) AS n FROM photos').get().n;
 
-  return { server, isEmpty, createInvite };
+  return { server, isEmpty, createInvite, expireDrops, legacyPhotos: legacy || 0 };
+}
+
+// A minimal STUN server (RFC 8489 binding requests only). It tells a browser its own public address,
+// which two browsers need to connect directly, without involving a third-party service.
+export function startStun(port, host) {
+  const COOKIE = 0x2112a442;
+  const socket = dgram.createSocket('udp4');
+  socket.on('message', (msg, peer) => {
+    if (msg.length < 20 || msg.readUInt16BE(0) !== 0x0001 || msg.readUInt32BE(4) !== COOKIE) return;
+    const out = Buffer.alloc(32);
+    out.writeUInt16BE(0x0101, 0); // binding success
+    out.writeUInt16BE(12, 2);
+    msg.copy(out, 4, 4, 20); // cookie and transaction id
+    out.writeUInt16BE(0x0020, 20); // XOR-MAPPED-ADDRESS
+    out.writeUInt16BE(8, 22);
+    out[25] = 1; // IPv4
+    out.writeUInt16BE(peer.port ^ (COOKIE >>> 16), 26);
+    peer.address.split('.').forEach((n, i) => { out[28 + i] = Number(n) ^ msg[4 + i]; });
+    socket.send(out, peer.port, peer.address);
+  });
+  socket.on('error', (e) => console.error(`Direct connections will be limited: the STUN port failed (${e.message})`));
+  socket.bind(port, host);
+  return socket;
 }
 
 if (process.argv[1] && fs.realpathSync(process.argv[1]) === fileURLToPath(import.meta.url)) {
   const port = Number(process.env.PORT ?? 3000);
   const baseUrl = (process.env.BASE_URL ?? `http://localhost:${port}`).replace(/\/$/, '');
+  const host = process.env.HOST ?? '127.0.0.1';
+  // STUN_URL points at another STUN server, for hosts that cannot accept UDP.
+  const stunPort = Number(process.env.STUN_PORT ?? 3478);
+  const stunUrl = process.env.STUN_URL ?? (stunPort ? `stun:${new URL(baseUrl).hostname}:${stunPort}` : '');
+  const stun = stunPort && !process.env.STUN_URL ? startStun(stunPort, host) : null;
   const app = createApp({
+    iceServers: stunUrl ? [{ urls: stunUrl }] : [],
     origin: new URL(baseUrl).origin,
     dataDir: path.resolve(process.env.DATA_DIR ?? 'data'),
-    quotaBytes: Number(process.env.QUOTA_MB ?? 5120) * 1024 * 1024,
+    quotaBytes: Number(process.env.QUOTA_MB ?? 1024) * 1024 * 1024,
     trustedProxies: Number(process.env.TRUSTED_PROXIES ?? 0),
   });
-  app.server.listen(port, process.env.HOST ?? '127.0.0.1', () => {
+  if (app.legacyPhotos) {
+    console.warn(`This data folder still holds ${app.legacyPhotos} photos from the earlier photo-library version. They have been `
+      + 'left untouched, but this version cannot show them. Run git commit 1dbf420 to open and save them.');
+  }
+  app.server.listen(port, host, () => {
     console.log(`Photo Share is running at ${baseUrl}`);
     if (app.isEmpty()) {
       console.log(`\nCreate the administrator account with this one-time link:\n  ${baseUrl}/#invite=${app.createInvite()}\n`);
     }
   });
   for (const s of ['SIGINT', 'SIGTERM']) {
-    process.on(s, () => { app.server.close(() => process.exit(0)); app.server.closeAllConnections(); });
+    process.on(s, () => { stun?.close(); app.server.close(() => process.exit(0)); app.server.closeAllConnections(); });
   }
 }

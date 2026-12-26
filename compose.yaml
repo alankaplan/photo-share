@@ -7,6 +7,8 @@ services:
     environment:
       BASE_URL: https://${DOMAIN:?Set DOMAIN to your domain name}
       TRUSTED_PROXIES: 1
+    # Lets browsers find a direct route to each other. Open UDP 3478 in the firewall.
+    ports: ["3478:3478/udp"]
     volumes:
       - photos:/data
   caddy:

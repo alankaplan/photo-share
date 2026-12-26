@@ -1,4 +1,8 @@
+import { api, whenSignedOut } from './api.js';
+import * as courier from './courier.js';
 import * as C from './crypto.js';
+import { directSupported } from './direct.js';
+import * as store from './store.js';
 
 const root = document.getElementById('app');
 const MIN_PASSWORD = 12;
@@ -7,8 +11,8 @@ const THUMB_EDGE = 480;
 
 let me = null; // { id, username, isAdmin, privateKey, publicKey }
 let people = []; // everyone else: { id, username, publicKey, changed }
-let photos = [];
-let view = 'shared';
+let photos = []; // what this browser holds, newest first; see courier.js for recipient states
+let view = 'received';
 const thumbs = new Map(); // photo id -> Promise of object URL
 
 // Small helpers ----------------------------------------------------------------
@@ -22,27 +26,6 @@ function h(tag, props = {}, ...children) {
   }
   el.append(...children.flat().filter((c) => c != null && c !== false));
   return el;
-}
-async function api(method, url, body) {
-  const isBlob = body instanceof Blob;
-  let res;
-  try {
-    res = await fetch(url, {
-      method,
-      headers: { 'X-Photo-Share': '1', ...(body && !isBlob && { 'Content-Type': 'application/json' }) },
-      body: body && !isBlob ? JSON.stringify(body) : body,
-    });
-  } catch {
-    throw new Error('Could not reach the server. Check your connection and try again');
-  }
-  if (!res.ok) {
-    const err = new Error((await res.json().catch(() => ({}))).error ?? `Request failed (${res.status})`);
-    err.status = res.status;
-    // The session ended elsewhere (expired, or the password was changed).
-    if (res.status === 401 && me) { await forgetIdentity(); location.reload(); }
-    throw err;
-  }
-  return res.headers.get('Content-Type') === 'application/json' ? res.json() : res.arrayBuffer();
 }
 let toastTimer;
 function toast(message) {
@@ -79,26 +62,9 @@ function openDialog(className, ...children) {
   return dialog;
 }
 
-// The unlocked, non-extractable private key is kept in IndexedDB until sign-out ----
-function identityStore(mode, run) {
-  return new Promise((resolve, reject) => {
-    const open = indexedDB.open('photo-share', 1);
-    open.onupgradeneeded = () => open.result.createObjectStore('identity');
-    open.onerror = () => reject(open.error);
-    open.onsuccess = () => {
-      const tx = open.result.transaction('identity', mode);
-      const req = run(tx.objectStore('identity'));
-      tx.oncomplete = () => { open.result.close(); resolve(req.result); };
-      tx.onabort = () => { open.result.close(); reject(tx.error); };
-    };
-  });
-}
-const forgetIdentity = () => identityStore('readwrite', (s) => s.clear());
-
 async function signIn(user, pkcs8) {
   const identity = await C.loadIdentity(pkcs8);
-  // If storage is unavailable (some private windows), you just sign in again after a reload.
-  await identityStore('readwrite', (s) => s.put({ userId: user.id, ...identity }, 'current')).catch(console.warn);
+  await store.putIdentity({ userId: user.id, ...identity });
   me = { ...user, ...identity };
   history.replaceState(null, '', '/');
 }
@@ -257,7 +223,7 @@ function showLogin() {
 function showRegister(invite) {
   authScreen({
     title: 'Create your account',
-    intro: 'You have been invited to share photos privately. Only the people you choose can open your photos.',
+    intro: 'You have been invited to send photos privately. Only the people you choose can open them.',
     fields: [usernameField(), ...newPasswordFields()],
     action: 'Create account',
     busyLabel: 'Creating your keys…',
@@ -341,34 +307,45 @@ function showRecover() {
 }
 
 // Data ---------------------------------------------------------------------------
-async function refresh() {
-  const [u, p] = await Promise.all([api('GET', '/api/users'), api('GET', '/api/photos')]);
+async function loadPeople() {
+  const { users } = await api('GET', '/api/users');
   // Remember everyone's key the first time we see it. A key never legitimately changes,
-  // so if one does, refuse to share with it.
+  // so if one does, refuse to send to it.
   const pinKey = `known-keys:${me.id}`;
   const pins = JSON.parse(localStorage.getItem(pinKey) ?? '{}');
-  people = u.users.filter((x) => x.id !== me.id).map((x) => {
+  people = users.filter((x) => x.id !== me.id).map((x) => {
     pins[x.id] ??= x.publicKey;
     return { ...x, changed: pins[x.id] !== x.publicKey };
   });
   localStorage.setItem(pinKey, JSON.stringify(pins));
-
-  const known = new Map(photos.map((x) => [x.id, x]));
-  photos = (await Promise.all(p.photos.map(async (x) => {
-    const old = known.get(x.id);
-    if (old) return Object.assign(old, { recipients: x.recipients });
+}
+async function loadPhotos() {
+  const known = new Map(photos.map((x) => [x.key, x]));
+  const loaded = await Promise.all((await store.listPhotos(me.id)).map(async (record) => {
+    const old = known.get(record.key);
+    if (old) return Object.assign(old, record);
     try {
-      const rawKey = await C.unwrapPhotoKey(x.key, me.privateKey);
-      const key = await C.importPhotoKey(rawKey);
-      return { ...x, cryptoKey: key, meta: await C.openMeta(key, x.id, x.meta) };
+      const cryptoKey = await C.importPhotoKey(await C.unwrapPhotoKey(record.wrapped, me.privateKey));
+      const { caption } = await C.openMeta(cryptoKey, record.id, record.meta);
+      return { ...record, cryptoKey, caption: String(caption ?? '').slice(0, 500) };
     } catch (e) {
-      console.error('Could not decrypt photo', x.id, e);
+      console.error('Could not decrypt photo', record.id, e);
       return null;
     }
-  }))).filter(Boolean);
+  }));
+  photos = loaded.filter(Boolean).sort((a, b) => b.createdAt - a.createdAt);
+}
+const listeners = new Set(); // open dialogs that show delivery states
+async function photosChanged() {
+  if (!me) return;
+  await loadPhotos();
+  if (root.querySelector('nav') && (view === 'received' || view === 'sent')) render();
+  listeners.forEach((fn) => fn());
 }
 async function fetchImage(photo, kind) {
-  const data = await C.decrypt(photo.cryptoKey, await api('GET', `/api/photos/${photo.id}/${kind}`), `${kind}:${photo.id}`);
+  const stored = await store.getBlob(photo.key, kind);
+  if (!stored) throw new Error('This photo is no longer on this device');
+  const data = await C.decrypt(photo.cryptoKey, stored, `${kind}:${photo.id}`);
   return new Blob([data], { type: 'image/jpeg' });
 }
 function thumbUrl(photo) {
@@ -379,49 +356,62 @@ function thumbUrl(photo) {
   }
   return thumbs.get(photo.id);
 }
-const nameOf = (id) => people.find((p) => p.id === id)?.username ?? 'someone';
-const audience = (photo) => {
-  const names = photo.recipients.map(nameOf);
-  if (!names.length) return 'Only you';
-  return names.length > 2 ? `${names.slice(0, 2).join(', ')} +${names.length - 2}` : names.join(', ');
+const STATES = {
+  queued: 'Sending…',
+  waiting: 'Waiting for a direct connection',
+  dropped: 'In the drop-off, not collected yet',
+  delivered: 'Delivered',
+  expired: 'Not collected in time',
+  cancelled: 'Cancelled',
+  failed: 'Not sent',
+  recalling: 'Asked to delete',
+  recalled: 'Deleted from their device',
 };
+const stateText = (r) => (r.error ? `${STATES[r.state]}. ${r.error}` : STATES[r.state]);
+function summary(photo) {
+  if (!photo.mine) return `From ${photo.peerName}`;
+  const names = photo.recipients.map((r) => r.name);
+  const to = names.length > 2 ? `${names.slice(0, 2).join(', ')} +${names.length - 2}` : names.join(', ');
+  const open = ['failed', 'expired', 'queued', 'waiting', 'dropped'].find((s) => photo.recipients.some((r) => r.state === s));
+  return `${to} · ${{ dropped: 'In drop-off', waiting: 'Waiting', expired: 'Not collected' }[open] ?? (open ? STATES[open] : 'Done')}`;
+}
 
 // Main app -----------------------------------------------------------------------
-const VIEWS = { shared: 'Shared with me', mine: 'My photos', people: 'People', account: 'Account' };
+const VIEWS = { received: 'Received', sent: 'Sent', people: 'People', account: 'Account' };
 
 async function showApp() {
   root.replaceChildren(h('p', { class: 'empty' }, 'Loading your photos…'));
-  await refresh();
-  if (!photos.some((p) => !p.mine) && photos.length) view = 'mine';
+  await Promise.all([loadPeople(), loadPhotos()]);
   render();
+  courier.start({ me, people: () => people, changed: photosChanged, notify: toast });
 }
 
 function render() {
   const nav = h('nav', { 'aria-label': 'Main' }, Object.entries(VIEWS).map(([id, label]) => h('button', {
     'aria-current': view === id ? 'page' : 'false',
-    onclick: () => { view = id; scrollTo(0, 0); render(); if (id !== 'account') update(); },
+    onclick: () => { view = id; scrollTo(0, 0); render(); if (id === 'people') refreshPeople(); },
   }, label)));
   const picker = h('input', {
     type: 'file', accept: 'image/jpeg,image/png,image/webp,image/gif,image/avif', multiple: true, hidden: true,
-    onchange: () => { if (picker.files.length) uploadDialog([...picker.files]); picker.value = ''; },
+    onchange: () => { if (picker.files.length) sendDialog([...picker.files]); picker.value = ''; },
   });
   root.replaceChildren(
     h('header', {},
       h('span', { class: 'brand' }, 'Photo Share'), nav,
-      h('button', { class: 'primary', onclick: () => picker.click() }, 'Add photos'), picker),
-    h('main', {}, { shared: gallery, mine: gallery, people: peopleView, account: accountView }[view]()));
+      h('button', { class: 'primary', onclick: () => picker.click() }, 'Send photos'), picker),
+    h('main', {}, { received: gallery, sent: gallery, people: peopleView, account: accountView }[view]()));
 }
-async function update() {
+async function refreshPeople() {
   try {
-    const signature = () => JSON.stringify([people, photos.map((p) => [p.id, p.recipients])]);
-    const before = signature();
-    await refresh();
-    if (signature() !== before && view !== 'account') render();
+    const before = JSON.stringify(people);
+    await loadPeople();
+    if (JSON.stringify(people) !== before && view === 'people') render();
   } catch (e) { toast(e.message); }
 }
 document.addEventListener('visibilitychange', () => {
-  if (me && root.querySelector('nav') && !document.hidden && !document.querySelector('dialog')) update();
+  if (me && root.querySelector('nav') && !document.hidden) refreshPeople();
 });
+addEventListener('beforeunload', (e) => { if (me && photos.some(courier.isQueued)) e.preventDefault(); });
 
 const lazy = new IntersectionObserver((entries) => {
   for (const { isIntersecting, target } of entries) {
@@ -431,43 +421,83 @@ const lazy = new IntersectionObserver((entries) => {
   }
 }, { rootMargin: '400px' });
 
-const visiblePhotos = () => photos.filter((p) => p.mine === (view === 'mine'));
+const visiblePhotos = () => photos.filter((p) => p.mine === (view === 'sent'));
 function gallery() {
   const list = visiblePhotos();
   if (!list.length) {
-    return h('p', { class: 'empty' }, view === 'mine'
-      ? 'You have not added any photos yet. Use “Add photos”, or drop them anywhere on this page.'
-      : 'Nothing here yet. Photos appear here when someone chooses to share them with you.');
+    return h('p', { class: 'empty' }, view === 'sent'
+      ? 'You have not sent any photos from this device yet. Use “Send photos”, or drop them anywhere on this page.'
+      : 'Nothing on this device yet. Photos sent to you arrive here while this page is open.');
   }
+  const unsaved = list.filter((p) => !p.mine && !p.saved);
+  return h('div', {}, unsaved.length > 0 && saveNotice(unsaved), grid(list));
+}
+// Phones save one photo at a time, through their own share sheet.
+const isPhone = () => matchMedia('(pointer: coarse)').matches;
+function saveNotice(unsaved) {
+  return h('div', { class: 'notice' },
+    h('p', {}, `${plural(unsaved.length, 'photo')} not saved yet. These are only in this browser, which may clear them. `
+      + 'Save the ones you want to keep.'),
+    !isPhone() && h('button', {
+      onclick: (e) => busy(e.currentTarget, 'Saving…', async () => {
+        for (const photo of unsaved) {
+          download(photo, await fetchImage(photo, 'full'));
+          await store.updatePhoto(photo.key, (p) => { p.saved = true; });
+          await new Promise((r) => setTimeout(r, 300)); // browsers drop downloads that start too close together
+        }
+        await photosChanged();
+      }),
+    }, 'Save all'));
+}
+const fileName = (photo) => `photo-${new Date(photo.createdAt).toISOString().slice(0, 10)}-${photo.id.slice(0, 4)}.jpg`;
+function download(photo, blob) {
+  const url = URL.createObjectURL(blob);
+  h('a', { href: url, download: fileName(photo) }).click();
+  setTimeout(() => URL.revokeObjectURL(url), 60_000);
+}
+async function save(photo, blob) {
+  const files = [new File([blob], fileName(photo), { type: 'image/jpeg' })];
+  if (isPhone() && navigator.canShare?.({ files })) {
+    try { await navigator.share({ files }); } catch (e) {
+      if (e.name === 'AbortError') return;
+      throw e;
+    }
+  } else download(photo, blob);
+  if (!photo.mine) await courier.markSaved(photo);
+}
+function grid(list) {
   return h('div', { class: 'grid' }, list.map((photo) => {
-    const who = photo.mine ? audience(photo) : `From ${photo.owner}`;
-    const img = h('img', { alt: photo.meta.caption || `Photo, ${formatDate(photo.createdAt)}` });
+    const img = h('img', { alt: photo.caption || `Photo, ${formatDate(photo.createdAt)}` });
     img.photo = photo;
     lazy.observe(img);
-    return h('button', { class: 'tile', onclick: () => viewer(photo) }, img, h('span', {}, who));
+    return h('button', { class: 'tile', onclick: () => viewer(photo) }, img, h('span', {}, summary(photo)));
   }));
 }
 
-function recipientList(selected = []) {
+function recipientList(candidates = people) {
   if (!people.length) {
     return h('p', { class: 'muted' }, me.isAdmin
-      ? 'Nobody else has joined yet. Invite someone from the People page.' : 'Nobody else has joined yet.');
+      ? 'Nobody else has joined yet. Invite someone from the People page first.' : 'Nobody else has joined yet.');
   }
-  return h('fieldset', { class: 'recipients' }, h('legend', {}, 'Who can see this?'), people.map((p) =>
+  return h('fieldset', { class: 'recipients' }, h('legend', {}, 'Who should get this?'), candidates.map((p) =>
     h('label', { class: 'check' },
-      h('input', {
-        type: 'checkbox', name: 'recipient', value: p.id, checked: selected.includes(p.id),
-        disabled: p.changed && !selected.includes(p.id),
-      }),
-      p.username, p.changed && h('span', { class: 'error' }, 'Security code changed. Sharing is blocked'))));
+      h('input', { type: 'checkbox', name: 'recipient', value: p.id, disabled: p.changed }),
+      p.username, p.changed && h('span', { class: 'error' }, 'Security code changed. Sending is blocked'))));
 }
+function directOnlyOption(checked = false) {
+  return courier.directAllowed() && h('label', { class: 'check' },
+    h('input', { type: 'checkbox', name: 'direct', checked }),
+    h('span', {}, 'Direct only', h('span', { class: 'muted small block' },
+      'Never use the drop-off. It is sent when you both have this site open.')));
+}
+const wantsDirectOnly = (dialog) => !!dialog.querySelector('input[name=direct]')?.checked;
 const chosen = (dialog) =>
   [...dialog.querySelectorAll('input[name=recipient]:checked')].map((i) => people.find((p) => p.id === i.value));
 
 // The checkbox is disabled too, but this is the check that counts.
 function assertTrusted(recipients) {
   const bad = recipients.find((p) => p.changed);
-  if (bad) throw new Error(`The security code for ${bad.username} has changed, so sharing with them is blocked`);
+  if (bad) throw new Error(`The security code for ${bad.username} has changed, so sending to them is blocked`);
 }
 
 // Redrawing the picture also drops everything hidden in the file, such as GPS location.
@@ -485,7 +515,7 @@ async function toJpeg(bitmap, maxEdge, quality) {
   if (!blob) throw new Error('This picture is too large for your browser to process');
   return blob.arrayBuffer();
 }
-async function uploadOne(file, caption, recipients) {
+async function sendOne(file, caption, recipients, directOnly) {
   let bitmap;
   try { bitmap = await createImageBitmap(file, { imageOrientation: 'from-image' }); } catch {
     throw new Error('Your browser cannot open this type of picture. Try a JPEG or PNG');
@@ -493,19 +523,17 @@ async function uploadOne(file, caption, recipients) {
   const thumb = await toJpeg(bitmap, THUMB_EDGE, 0.8);
   const full = await toJpeg(bitmap, FULL_EDGE, 0.9);
   bitmap.close();
-  const body = await C.buildUpload({
-    id: crypto.randomUUID(), meta: { caption }, thumb, full,
-    recipients: [{ id: me.id, publicKey: me.publicKey }, ...recipients],
-  });
-  await api('POST', '/api/photos', body);
+  const id = crypto.randomUUID();
+  const sealed = await C.sealPhoto({ id, meta: { caption }, thumb, full, publicKey: me.publicKey });
+  await courier.addOwnPhoto({ id, sealed, people: recipients, directOnly });
 }
 
-function uploadDialog(files) {
+function sendDialog(files) {
   const urls = files.map((f) => URL.createObjectURL(f));
   const errors = h('div', { class: 'error', role: 'alert' });
   const previews = h('div', { class: 'previews' }, urls.slice(0, 8).map((src) => h('img', { src, alt: '' })),
     files.length > 8 && h('span', { class: 'muted' }, `+${files.length - 8} more`));
-  const heading = h('h2', {}, `Add ${plural(files.length, 'photo')}`);
+  const heading = h('h2', {}, `Send ${plural(files.length, 'photo')}`);
   const caption = h('input', { maxLength: 500 });
   const cancel = h('button', { type: 'button', onclick: () => dialog.close() }, 'Cancel');
   const submit = h('button', { class: 'primary' });
@@ -514,6 +542,7 @@ function uploadDialog(files) {
     onsubmit: (e) => {
       e.preventDefault();
       const recipients = chosen(dialog);
+      const directOnly = wantsDirectOnly(dialog);
       const inputs = form.querySelectorAll('input:enabled');
       errors.replaceChildren();
       busy(submit, null, async () => {
@@ -523,8 +552,8 @@ function uploadDialog(files) {
         const failed = [];
         let n = 0;
         for (const file of files) {
-          submit.textContent = `Encrypting and uploading ${++n} of ${files.length}…`;
-          try { await uploadOne(file, caption.value.trim(), recipients); } catch (err) {
+          submit.textContent = `Encrypting ${++n} of ${files.length}…`;
+          try { await sendOne(file, caption.value.trim(), recipients, directOnly); } catch (err) {
             console.error(err);
             failed.push(file);
             errors.append(h('p', {}, `${file.name}: ${err.message}`));
@@ -534,23 +563,24 @@ function uploadDialog(files) {
         files = failed; // a retry only sends what did not make it
         uploading = cancel.disabled = false;
         inputs.forEach((i) => { i.disabled = false; });
-        heading.textContent = `Add ${plural(files.length, 'photo')}`;
-        if (sent) { view = 'mine'; await refresh(); render(); }
+        heading.textContent = `Send ${plural(files.length, 'photo')}`;
+        if (sent) { view = 'sent'; await courier.wake(); }
         if (!failed.length) {
           dialog.close();
-          toast(`${plural(sent, 'photo')} added`);
+          toast(`Sending ${plural(sent, 'photo')}. Keep this page open until it is done`);
         }
       }).then(label);
     },
   },
   heading, previews, recipientList(),
   h('label', { class: 'field' }, h('span', {}, files.length > 1 ? 'Caption for all of these (optional)' : 'Caption (optional)'), caption),
-  h('p', { class: 'muted small' }, 'Location and camera details are removed before upload.'),
-  errors, h('div', { class: 'actions' }, cancel, submit));
+  h('p', { class: 'muted small' }, 'Location and camera details are removed before sending.'),
+  directOnlyOption(), errors, h('div', { class: 'actions' }, cancel, submit));
   const dialog = openDialog('sheet', form);
   const label = () => {
     const n = chosen(dialog).length;
-    submit.textContent = n ? `Share with ${n === 1 ? '1 person' : `${n} people`}` : 'Save, only for me';
+    submit.textContent = n ? `Send to ${n === 1 ? '1 person' : `${n} people`}` : 'Choose who gets this';
+    submit.disabled = !n;
   };
   form.addEventListener('change', label);
   label();
@@ -558,30 +588,58 @@ function uploadDialog(files) {
   dialog.addEventListener('close', () => urls.forEach((u) => URL.revokeObjectURL(u)));
 }
 
-function shareDialog(photo, onsaved) {
-  const save = h('button', { class: 'primary' }, 'Save');
-  const form = h('form', {
-    onsubmit: (e) => {
-      e.preventDefault();
-      busy(save, 'Saving…', async () => {
-        const wanted = chosen(dialog);
-        const added = wanted.filter((p) => !photo.recipients.includes(p.id));
-        assertTrusted(added);
-        const remove = photo.recipients.filter((id) => !wanted.some((p) => p.id === id));
-        const raw = added.length ? await C.unwrapPhotoKey(photo.key, me.privateKey) : null;
-        const add = await Promise.all(added.map(async (p) => ({ userId: p.id, key: await C.wrapPhotoKey(raw, p.publicKey) })));
-        await api('PUT', `/api/photos/${photo.id}/recipients`, { add, remove });
-        photo.recipients = wanted.map((p) => p.id);
-        dialog.close();
-        render();
-        onsaved();
-      });
-    },
-  },
-  h('h2', {}, 'Sharing'), recipientList(photo.recipients),
-  h('p', { class: 'muted small' }, 'Unticking someone removes the photo from their account. It cannot undo a copy they already saved.'),
-  h('div', { class: 'actions' }, h('button', { type: 'button', onclick: () => dialog.close() }, 'Cancel'), save));
-  const dialog = openDialog('sheet', form);
+// Shows where a sent photo has got to, with what can still be done about it.
+function deliveryDialog(photo) {
+  const list = h('ul', { class: 'people' });
+  const more = h('div');
+  const act = (label, action, danger) => h('button', {
+    class: danger ? 'danger' : '', onclick: (e) => busy(e.currentTarget, null, action),
+  }, label);
+  const resend = (r, directOnly) => async () => {
+    const person = people.find((p) => p.id === r.id);
+    if (!person) throw new Error(`${r.name} no longer has an account`);
+    assertTrusted([person]);
+    await courier.sendTo(photo, [person], directOnly);
+  };
+  function actions(r) {
+    if (r.state === 'delivered') {
+      return [act('Ask to delete', async () => {
+        if (confirm(`Ask ${r.name}’s app to delete this photo? It happens when they next open the site on the device that `
+          + 'received it. It cannot remove a copy they saved.')) await courier.recall(photo, r);
+      }, true)];
+    }
+    if (r.state === 'recalling') return [];
+    if (['expired', 'cancelled', 'failed', 'recalled'].includes(r.state)) return [act('Send again', resend(r))];
+    return [r.state === 'waiting' && act('Use the drop-off', resend(r, false)), act('Cancel', () => courier.cancel(photo, r), true)];
+  }
+  function draw() {
+    if (!photos.includes(photo)) return dialog.close();
+    list.replaceChildren(...photo.recipients.map((r) => h('li', {},
+      h('div', {}, h('strong', {}, r.name), h('span', { class: 'muted small' }, stateText(r))),
+      h('div', { class: 'actions' }, actions(r)))));
+    const others = people.filter((p) => !photo.recipients.some((r) => r.id === p.id));
+    // Leave the form alone while it is being filled in.
+    if (more.querySelector('input:checked') && others.length) return;
+    more.replaceChildren(others.length ? h('form', {
+      onsubmit: (e) => {
+        e.preventDefault();
+        const wanted = chosen(more);
+        if (!wanted.length) return;
+        const directOnly = wantsDirectOnly(more);
+        busy(e.submitter, 'Sending…', async () => {
+          assertTrusted(wanted);
+          more.replaceChildren();
+          await courier.sendTo(photo, wanted, directOnly);
+        });
+      },
+    }, h('h2', {}, 'Send to more people'), recipientList(others), directOnlyOption(photo.directOnly),
+    h('div', { class: 'actions' }, h('button', { class: 'primary' }, 'Send'))) : '');
+  }
+  const dialog = openDialog('sheet', h('div', { class: 'stack' }, h('h2', {}, 'Delivery'), list, more,
+    h('div', { class: 'actions' }, h('button', { onclick: () => dialog.close() }, 'Close'))));
+  listeners.add(draw);
+  dialog.addEventListener('close', () => listeners.delete(draw));
+  draw();
 }
 
 function viewer(photo) {
@@ -593,41 +651,33 @@ function viewer(photo) {
   const info = h('p', { class: 'muted small' });
   const prev = h('button', { 'aria-label': 'Previous photo', onclick: () => step(-1) }, '‹');
   const next = h('button', { 'aria-label': 'Next photo', onclick: () => step(1) }, '›');
-  const share = h('button', { onclick: () => shareDialog(photo, describe) }, 'Sharing');
-  const download = h('button', {
-    onclick: () => {
-      const link = h('a', { href: url, download: `photo-${new Date(photo.createdAt).toISOString().slice(0, 10)}-${photo.id.slice(0, 4)}.jpg` });
-      link.click();
-    },
-  }, 'Download');
+  const delivery = h('button', { onclick: () => deliveryDialog(photo) }, 'Delivery');
+  const saveButton = h('button', { onclick: () => busy(saveButton, null, () => save(photo, blob)) }, 'Save');
   const remove = h('button', { class: 'danger', onclick: () => {
     const question = photo.mine
-      ? 'Delete this photo for you and everyone you shared it with? This cannot be undone.'
-      : `Remove this photo from your account? ${photo.owner} would have to share it again.`;
+      ? 'Delete this photo from this device? Anything not delivered yet is cancelled. People who already have it keep it.'
+      : `Delete this photo from this device?${photo.saved ? '' : ' You have not saved a copy.'} ${photo.peerName} would have to send it again.`;
     if (!confirm(question)) return;
     busy(remove, null, async () => {
-      await api('DELETE', `/api/photos/${photo.id}`);
-      photos = photos.filter((p) => p !== photo);
+      await courier.removePhoto(photo);
       dialog.close();
-      render();
     });
-  } });
+  } }, 'Delete');
 
   function describe() {
     const date = formatDate(photo.createdAt);
-    info.textContent = photo.mine
-      ? `${date} · Shared with: ${photo.recipients.map(nameOf).join(', ') || 'only you'}` : `${date} · From ${photo.owner}`;
+    info.textContent = `${date} · ${photo.mine ? `To ${photo.recipients.map((r) => `${r.name} (${stateText(r)})`).join(', ')}`
+      : `From ${photo.peerName}${photo.saved ? ' · Saved' : ''}`}`;
   }
   async function show() {
     const current = photo;
     const i = list.indexOf(photo);
     prev.disabled = i === 0;
     next.disabled = i === list.length - 1;
-    share.hidden = !photo.mine;
-    remove.textContent = photo.mine ? 'Delete' : 'Remove';
-    caption.textContent = photo.meta.caption;
-    img.alt = photo.meta.caption || 'Photo';
-    download.disabled = true;
+    delivery.hidden = !photo.mine;
+    caption.textContent = photo.caption;
+    img.alt = photo.caption || 'Photo';
+    saveButton.disabled = true;
     describe();
     if (url) URL.revokeObjectURL(url);
     url = null;
@@ -635,11 +685,12 @@ function viewer(photo) {
     try {
       const preview = await thumbUrl(current);
       if (photo === current && !url) img.src = preview;
-      blob = await fetchImage(current, 'full');
+      const full = await fetchImage(current, 'full');
       if (photo !== current || !dialog.open) return;
+      blob = full;
       url = URL.createObjectURL(blob);
       img.src = url;
-      download.disabled = false;
+      saveButton.disabled = false;
     } catch (e) { if (photo === current) toast(e.message); }
   }
   function step(d) {
@@ -649,12 +700,15 @@ function viewer(photo) {
   const dialog = openDialog('viewer',
     h('div', { class: 'stage' }, prev, img, next),
     h('footer', {}, h('div', {}, caption, info),
-      h('div', { class: 'actions' }, share, download, remove, h('button', { onclick: () => dialog.close() }, 'Close'))));
+      h('div', { class: 'actions' }, delivery, saveButton, remove, h('button', { onclick: () => dialog.close() }, 'Close'))));
   dialog.addEventListener('keydown', (e) => {
     if (e.key === 'ArrowLeft') step(-1);
     if (e.key === 'ArrowRight') step(1);
   });
-  dialog.addEventListener('close', () => { if (url) URL.revokeObjectURL(url); });
+  // The sender may have asked for the photo to be deleted while it is open.
+  const onchange = () => { if (photos.includes(photo)) describe(); else dialog.close(); };
+  listeners.add(onchange);
+  dialog.addEventListener('close', () => { listeners.delete(onchange); if (url) URL.revokeObjectURL(url); });
   show();
 }
 
@@ -667,7 +721,7 @@ function peopleView() {
   const inviteBox = h('div');
   return h('div', { class: 'page' },
     h('h1', {}, 'People'),
-    h('p', { class: 'muted' }, 'Everyone here can be chosen when you share a photo. They see nothing until you choose them.'),
+    h('p', { class: 'muted' }, 'Everyone here can be chosen when you send a photo. They get nothing until you choose them.'),
     me.isAdmin && h('section', {},
       h('button', {
         onclick: (e) => busy(e.currentTarget, 'Creating…', async () => {
@@ -683,12 +737,13 @@ function peopleView() {
       }, 'Invite someone'), inviteBox),
     people.length ? h('ul', { class: 'people' }, people.map((p) => h('li', {},
       h('div', {}, h('strong', {}, p.username), securityCode(p.publicKey),
-        p.changed && h('p', { class: 'error' }, 'This security code has changed, which should never happen. Sharing is blocked. Contact them another way.')),
+        p.changed && h('p', { class: 'error' }, 'This security code has changed, which should never happen. Sending is blocked. Contact them another way.')),
       me.isAdmin && h('button', {
         class: 'danger',
         onclick: (e) => {
-          if (!confirm(`Remove ${p.username}? Their account and every photo they added will be deleted for everyone.`)) return;
-          busy(e.currentTarget, null, async () => { await api('DELETE', `/api/users/${p.id}`); await refresh(); render(); });
+          if (!confirm(`Remove ${p.username}? ` + 'Their account is deleted, and photos they sent that are still in the drop-off are cancelled. '
+            + 'Photos already delivered stay where they are.')) return;
+          busy(e.currentTarget, null, async () => { await api('DELETE', `/api/users/${p.id}`); await loadPeople(); render(); });
         },
       }, 'Remove')))) : h('p', { class: 'empty' }, 'Nobody else has joined yet.'),
     h('details', {}, h('summary', {}, 'What are the codes for?'),
@@ -748,6 +803,43 @@ function passkeyDialog(onadded) {
   h('div', { class: 'actions' }, h('button', { type: 'button', onclick: () => dialog.close() }, 'Cancel'), submit)));
 }
 
+function signOutDialog() {
+  const wipe = h('input', { type: 'checkbox' });
+  const submit = h('button', { class: 'primary' }, 'Sign out');
+  const unsaved = photos.filter((p) => !p.mine && !p.saved).length;
+  const dialog = openDialog('sheet', h('form', {
+    onsubmit: (e) => {
+      e.preventDefault();
+      busy(submit, 'Signing out…', async () => {
+        await api('POST', '/api/logout', {});
+        courier.stop();
+        if (wipe.checked) await store.deleteAllPhotos(me.id);
+        await store.clearIdentity();
+        me = null;
+        location.reload();
+      });
+    },
+  },
+  h('h2', {}, 'Sign out'),
+  photos.some(courier.isQueued) && h('p', { class: 'error' }, 'Some photos are still being sent. They will wait until you sign in here again.'),
+  h('p', { class: 'muted' }, 'Photos on this device stay encrypted here, and open again when you sign in.'),
+  h('label', { class: 'check' }, wipe, h('span', {}, 'Also delete them from this device',
+    unsaved > 0 && h('span', { class: 'error small block' }, `${plural(unsaved, 'received photo')} not saved yet would be lost`))),
+  h('div', { class: 'actions' }, h('button', { type: 'button', onclick: () => dialog.close() }, 'Cancel'), submit)));
+}
+function storageSection() {
+  const usage = h('p', { class: 'muted' }, `${plural(photos.length, 'photo')} on this device.`);
+  navigator.storage?.estimate?.().then(({ usage: n }) => { usage.append(` Using about ${Math.ceil(n / 1e6)} MB.`); }, () => {});
+  return h('section', {},
+    h('h2', {}, 'This device'), usage,
+    h('p', { class: 'muted' }, 'Each photo is kept on the device that received it. It does not appear on your other devices.'),
+    directSupported() && h('label', { class: 'check' },
+      h('input', { type: 'checkbox', checked: courier.directAllowed(), onchange: (e) => courier.setDirectAllowed(e.target.checked) }),
+      h('span', {}, 'Allow direct connections', h('span', { class: 'muted small block' },
+        'Photos skip the server when you are both online. The other person could see your IP address. If this is off, '
+        + 'everything goes through the drop-off.'))));
+}
+
 function accountView() {
   const error = h('p', { class: 'error', role: 'alert' });
   const button = h('button', {}, 'Change password');
@@ -773,13 +865,8 @@ function accountView() {
   return h('div', { class: 'page' },
     h('h1', {}, me.username),
     h('p', {}, 'Your security code ', securityCode(me.publicKey)),
-    h('button', {
-      onclick: (e) => busy(e.currentTarget, 'Signing out…', async () => {
-        await api('POST', '/api/logout', {});
-        await forgetIdentity();
-        location.reload();
-      }),
-    }, 'Sign out'),
+    h('button', { onclick: signOutDialog }, 'Sign out'),
+    storageSection(),
     passkeySection(),
     h('section', {}, h('h2', {}, 'Change password'), form));
 }
@@ -790,7 +877,14 @@ addEventListener('drop', (e) => {
   if (!e.dataTransfer.types.includes('Files')) return;
   e.preventDefault();
   const files = [...e.dataTransfer.files].filter((f) => f.type.startsWith('image/'));
-  if (files.length && root.querySelector('nav') && !document.querySelector('dialog')) uploadDialog(files);
+  if (files.length && root.querySelector('nav') && !document.querySelector('dialog')) sendDialog(files);
+});
+
+whenSignedOut(async () => {
+  if (!me) return;
+  me = null;
+  await store.clearIdentity();
+  location.reload();
 });
 
 // Start --------------------------------------------------------------------------
@@ -799,7 +893,7 @@ async function start() {
     root.replaceChildren(h('p', { class: 'empty' }, 'Photo Share needs a secure connection. Open this page with https://.'));
     return;
   }
-  const saved = await identityStore('readonly', (s) => s.get('current')).catch(() => null);
+  const saved = await store.getIdentity().catch(() => null);
   if (saved) {
     try {
       const { user } = await api('GET', '/api/me');
@@ -815,7 +909,8 @@ async function start() {
         return;
       }
     }
-    await forgetIdentity();
+    me = null;
+    await store.clearIdentity();
   }
   const invite = location.hash.match(/^#invite=([\w-]+)$/)?.[1];
   if (invite) showRegister(invite); else showLogin();
